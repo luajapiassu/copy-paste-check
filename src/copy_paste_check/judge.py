@@ -22,6 +22,7 @@ from typing import Callable
 
 from .config import is_test_path
 from .extract import FunctionInfo, _words, extract_functions
+from .hook import PROVEN, STRONG
 from .index import Index, Match
 
 MODEL = "haiku"
@@ -145,7 +146,7 @@ class Finding:
     lineno: int
     canonica: Match | None
     ressalva: str = ""
-    origem: str = "haiku"  # haiku | execucao | descartada
+    origem: str = "haiku"  # haiku | execucao | copia | descartada
 
 
 def _is_test(qualname: str) -> bool:
@@ -240,6 +241,39 @@ def _expand(idx: Index, items: list, runner: Runner) -> dict[int, list[str]]:
     return {int(m.group(1)): _words(m.group(2))[:8] for m in re.finditer(r"^\W*(\d+)\W+(.+)$", text, re.M)}
 
 
+def _mentions(f: FunctionInfo, qualname: str) -> bool:
+    """``f`` usa a função ``qualname`` (locais viram ``v`` nos tokens, então nome cru = nome de fora)."""
+    name = qualname.rsplit(".", 1)[-1]
+    return name in f.tokens or f".{name}" in f.tokens
+
+
+def _delegates(idx: Index, f: FunctionInfo, m: Match) -> bool:
+    """Uma já chama a outra: é reúso, não cópia. Era a maior fonte de alarme falso no uso real (casca que
+    resolve um parâmetro e chama a existente; rota que passou a chamar a função extraída dela)."""
+    if _mentions(f, m.qualname):
+        return True
+    got = _find(idx.root, m.path, m.qualname)
+    return bool(got and _mentions(got[0], f.qualname))
+
+
+def _proven(idx: Index, items: list) -> tuple[list[Finding], list]:
+    """Separa o que o hash já prova (``exact``/``struct``): sai como ``copia``, sem gastar modelo."""
+    out, rest, pairs = [], [], set()
+    pr = {(rel, f.qualname) for rel, f in items}
+    for rel, f in items:
+        same = [m for m in idx.query(f, limit=50) if m.kind in STRONG]
+        if not same:
+            rest.append((rel, f))
+            continue
+        best = min(same, key=lambda m: (m.path, m.qualname) in pr)  # prefere a que já existia antes do PR
+        pair = frozenset({(rel, f.qualname), (best.path, best.qualname)})
+        if pair not in pairs:  # duas novas iguais entre si: uma linha, não duas
+            pairs.add(pair)
+            more = f" (+{len(same) - 1} iguais no repositório)" if len(same) > 1 else ""
+            out.append(Finding(rel, f.qualname, f.lineno, best, PROVEN + more, "copia"))
+    return out, rest
+
+
 def _sem_acento(s: str) -> str:
     return s.upper().replace("Ã", "A")
 
@@ -256,7 +290,7 @@ def review(idx: Index, changed, runner: Runner = run_claude, k: int = 8, execute
     items = [(rel, f) for rel, funcs in changed for f in funcs
              if not _is_test(f.qualname) and f.n_tokens >= REVIEW_MIN_TOKENS]
     pr = {(rel, f.qualname) for rel, funcs in changed for f in funcs}
-    out: list[Finding] = []
+    out, items = _proven(idx, items)
     quase: dict[tuple[str, str], list[Match]] = {}
     if execute and items:
         from . import execfp  # import tardio: só quem executa paga
@@ -289,7 +323,8 @@ def review(idx: Index, changed, runner: Runner = run_claude, k: int = 8, execute
         extra = termos.get((rel, f.qualname))
         sugeridas = [m for m in idx.by_vocab(f, 4 + len(pr), extra) if (m.path, m.qualname) not in pr][:4] if extra else []
         for m in quase.get((rel, f.qualname), []) + idx.query(f, limit=3) + sugeridas + vocab:
-            if (m.path, m.qualname) not in seen and (m.path, m.qualname) != (rel, f.qualname):
+            if (m.path, m.qualname) not in seen and (m.path, m.qualname) != (rel, f.qualname) \
+                    and not _delegates(idx, f, m):
                 seen.add((m.path, m.qualname))
                 cands.append(m)
         cands = cands[: k + len(sugeridas)]  # as sugeridas pelos termos do modelo entram a mais, não no lugar

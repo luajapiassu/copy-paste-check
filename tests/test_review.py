@@ -471,3 +471,60 @@ def test_parse_review_correcao_no_meio_do_texto():
 def test_parse_veredito_no_fim():
     got = judge._parse_review("1 | f faz o mesmo; só muda o nome | USAR a.py:3 f\n2 | g usa dias corridos | NAO EXISTE")
     assert got == {1: ("USAR a.py:3 f", "f faz o mesmo; só muda o nome"), 2: ("NAO EXISTE", "g usa dias corridos")}
+
+
+# ---- alarme falso do review em uso real (2026-12) --------------------------------------------------------
+
+def _mexidas(idx, src: str, rel: str = "novo.py"):
+    (idx.root / rel).parent.mkdir(parents=True, exist_ok=True)
+    (idx.root / rel).write_text(textwrap.dedent(src), encoding="utf-8")
+    idx.scan()
+    return [(rel, extract_functions(textwrap.dedent(src), rel, 1, False))]
+
+
+def _nao_chama(*a):
+    raise AssertionError("não devia chamar o modelo")
+
+
+def test_copia_identica_e_provada_sem_modelo(idx):
+    """Saía como opinião do modelo ([haiku]) e foi descartada como falso positivo; o hash já prova."""
+    changed = _mexidas(idx, '''
+        def tira_acento(s):
+            limpo = unicodedata.normalize("NFKD", s or "")
+            return "".join(c for c in limpo if not unicodedata.combining(c)).casefold().strip()
+    ''')
+    (f,) = judge.review(idx, changed, runner=_nao_chama, execute=False)
+    assert (f.canonica.qualname, f.origem) == ("fold", "copia")
+    assert "não é falso positivo" in f.ressalva
+
+
+def test_funcao_que_ja_chama_a_existente_nao_e_duplicata(idx):
+    changed = _mexidas(idx, '''
+        def _fold_ou_vazio(texto):
+            """fold sem acento, casefold, strip."""
+            if texto is None:
+                return ""
+            return calc.fold(texto)
+    ''')
+    vistos = []
+    judge.review(idx, changed, runner=lambda p, *a: vistos.append(p) or "1 | nenhuma | NAO EXISTE", execute=False)
+    assert all("shared/calc.py:8 fold" not in p for p in vistos)
+
+
+def test_existente_que_chama_a_nova_nao_e_duplicata(idx):
+    """Extrair um pedaço da rota: a rota passa a chamar a nova, não é cópia dela."""
+    (idx.root / "rota.py").write_text("def rota_limpar(texto):\n    log(texto)\n    return _limpar_texto(texto)\n")
+    changed = _mexidas(idx, "def _limpar_texto(texto):\n    return guarda(texto.strip().lower())\n")
+    vistos = []
+    judge.review(idx, changed, runner=lambda p, *a: vistos.append(p) or "1 | nenhuma | NAO EXISTE", execute=False)
+    assert all("rota_limpar" not in p for p in vistos)
+
+
+def test_execucao_so_prova_quando_as_duas_respondem_as_mesmas_entradas(tmp_path: Path):
+    """``float(v)`` e o parser de "1.234,56" coincidem nos números e só um lê o texto: pista, não prova."""
+    pytest.importorskip("pandas")
+    (tmp_path / "a.py").write_text("def _num(v):\n    return float(v) * 1.0\n")
+    nova = ("def le_numero(v):\n    if isinstance(v, (int, float)):\n        return float(v)\n"
+            "    return float(v.replace('R$', '').replace('.', '').replace(',', '.'))\n")
+    found = execfp.matches(tmp_path, ["a.py"], {"novo.py": nova}, python=sys.executable)
+    assert [m.kind for ms in found.values() for m in ms] in ([], ["execucao~"])

@@ -226,8 +226,13 @@ def matches(root: Path, paths: list[str], new: dict[str, str], python: str | Non
                 continue
             # uma só roda em 4 entradas (só número) e a outra em 20 (número e texto): igual no pouco em comum
             # é pista, não prova
+            # uma lê "1.234,56" e a outra dá erro ali (parser x float()): coincidir nos números não prova.
+            # Só entradas de texto (s0…s8): nas numéricas, aceitar lista ou None a mais não muda a conta. E só compara entradas com o mesmo nº de argumentos: parâmetro opcional a mais não conta contra.
+            sizes = {k.count("|") for k in fps[key]} & {k.count("|") for k in fp}
+            answers = [{k for k, v in side.items() if v != NA and k[0] == "s" and k.count("|") in sizes} for side in (fps[key], fp)]
             wide = max(sum(v != NA for v in fps[key].values()), sum(v != NA for v in fp.values()))
-            if all(_close(x, y, 1e-7, 1.0) for x, y in pairs) and 2 * len(real) >= wide:
+            if all(_close(x, y, 1e-7, 1.0) for x, y in pairs) and 2 * len(real) >= wide \
+                    and answers[0] == answers[1]:
                 kind = "execucao"
             elif all(_close(x, y, NEAR, 1e-12) for x, y in real):  # inclui "uma devolve vazio, a outra não"
                 kind = "execucao~"
