@@ -20,7 +20,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 
-from .config import is_test_name, is_test_path
+from .config import fence, is_test_name, is_test_path, is_ts
 from .extract import FunctionInfo, _words, extract_functions
 from .hook import PROVEN, STRONG, TEST_HINT
 from .index import Index, Match
@@ -28,7 +28,7 @@ from .index import Index, Match
 MODEL = "haiku"
 
 ASK_SYSTEM = (
-    "Você procura, num repositório Python, funções que já fazem o que o usuário vai precisar escrever. "
+    "Você procura, num repositório, funções que já fazem o que o usuário vai precisar escrever. "
     "Use Grep com termo específico (sem varrer pastas), olhe shared/ primeiro, abra só candidatas (~20 linhas). "
     "Saída: uma linha por item: '<n> -> [USAR arq:linha assinatura | NAO EXISTE] - como chamar / ressalva "
     "(diferenças que mudam o resultado)'. Inclua one-liners (tirar acento, é dia útil?)."
@@ -208,9 +208,9 @@ def _ask_items(idx: Index, asks: list, runner: Runner) -> dict[int, tuple[str, s
         for c in cands:
             got = _find(idx.root, c.path, c.qualname)
             hint = " (rodando as duas em entradas de teste, o resultado é quase igual)" if c.kind == "execucao~" else ""
-            blocks.append(f"- {c.path}:{c.lineno} {c.qualname}{hint}\n```python\n"
+            blocks.append(f"- {c.path}:{c.lineno} {c.qualname}{hint}\n```{fence(c.path)}\n"
                           f"{_excerpt(got[1], REVIEW_LINES) if got else ''}\n```")
-        parts.append(f"## {i}. NOVA: {f.qualname}\n```python\n{(mine[1] if mine else '')[:1500]}\n```\n"
+        parts.append(f"## {i}. NOVA: {f.qualname}\n```{fence(rel)}\n{(mine[1] if mine else '')[:1500]}\n```\n"
                      "Candidatas existentes:\n" + "\n".join(blocks))
     return _parse_review(runner("\n\n".join(parts), REVIEW_SYSTEM, None, None))
 
@@ -232,7 +232,7 @@ def _expand(idx: Index, items: list, runner: Runner) -> dict[int, list[str]]:
     parts = []
     for i, (rel, f) in enumerate(items, 1):
         mine = _find(idx.root, rel, f.qualname)
-        parts.append(f"## {i}. {f.qualname}\n```python\n{(mine[1] if mine else '')[:800]}\n```")
+        parts.append(f"## {i}. {f.qualname}\n```{fence(rel)}\n{(mine[1] if mine else '')[:800]}\n```")
     try:
         text = runner("\n\n".join(parts), EXPAND_SYSTEM, None, None)
     except (RuntimeError, ValueError, subprocess.SubprocessError, OSError):
@@ -264,7 +264,7 @@ def _proven(idx: Index, items: list, novas: set[tuple[str, str]] | None) -> tupl
         hits = idx.query(f, limit=50)
         same, kind, why = [m for m in hits if m.kind in STRONG], "copia", PROVEN
         if is_test_path(rel):
-            why += ". Teste igual: apague um" if is_test_name(f.qualname) else ". Fixture/helper: mova para o conftest.py"
+            why += ". Teste igual: apague um" if is_test_name(f.qualname) else ". Fixture/helper: mova para o conftest.py (TS: módulo de helpers)"
         if not same and is_test_name(f.qualname) and (novas is None or (rel, f.qualname) in novas):
             same = [m for m in hits if m.kind == "struct~" and m.path == rel and is_test_name(m.qualname)]
             kind, why = "parametrizar", "mesmo teste, só mudam os valores: junte com parametrize"
@@ -304,8 +304,8 @@ def review(idx: Index, changed, runner: Runner = run_claude, k: int = 8, execute
     quase: dict[tuple[str, str], list[Match]] = {}
     if execute and items:
         from . import execfp  # import tardio: só quem executa paga
-        news = {rel: (idx.root / rel).read_text(encoding="utf-8", errors="replace") for rel in {r for r, f in items if not is_test_name(f.qualname)}}
-        paths = [p for (p,) in idx.db.execute("SELECT path FROM files") if not is_test_path(p)]
+        news = {rel: (idx.root / rel).read_text(encoding="utf-8", errors="replace") for rel in {r for r, f in items if not is_test_name(f.qualname) and not is_ts(r)}}
+        paths = [p for (p,) in idx.db.execute("SELECT path FROM files") if not is_test_path(p) and not is_ts(p)]
         by_exec = execfp.matches(idx.root, paths, news)
         rest = []
         for rel, f in items:

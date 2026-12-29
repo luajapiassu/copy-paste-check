@@ -1,7 +1,7 @@
 # copy-paste-check
 
 **A mesma conta, escrita duas vezes, um dia dá dois números.**
-copy-paste-check acha funções e fórmulas duplicadas em Python no momento em que o agente (Claude Code) escreve o arquivo, e de novo na revisão do PR.
+copy-paste-check acha funções e fórmulas duplicadas em Python e TS/TSX/JS no momento em que o agente (Claude Code) escreve o arquivo, e de novo na revisão do PR.
 
 Princípio: **o máximo determinístico, LLM só para o que não dá para decidir com regra.** O caminho rápido (hook e CLI) não chama nenhum modelo e não imprime nada quando não encontra duplicata. Isso mantém o custo de tokens perto de zero.
 
@@ -48,7 +48,7 @@ Os GIFs são gerados por [`media/demo.py`](media/demo.py): ele passa as duas ver
 
 **Padrão:** `exact`, `struct` e `near` (só biblioteca padrão). `formula` é opcional: ligue com `formula = true` no `.cpcheck.toml` (exige `pip install ".[formula]"`). `near = false` desliga o `near`. Trocar essas opções recria o índice sozinho.
 
-Cada função vira um conjunto de impressões digitais, calculadas a partir da AST (não de regex):
+Cada função vira um conjunto de impressões digitais, calculadas a partir da AST (não de regex). Em TS/TSX/JS a árvore vem do tree-sitter (extra `[ts]`): tipos, comentários e `function` × arrow não contam; `formula` e execução são só do Python. Uma linguagem nunca é candidata da outra.
 
 | Tipo | Técnica | Pega |
 |---|---|---|
@@ -66,7 +66,7 @@ Para as fórmulas não virarem ruído, cada operação, função conhecida ou co
 ## Instalação
 
 ```bash
-uv pip install -e ".[formula]"   # sem [formula] a camada de fórmulas fica desligada
+uv pip install -e ".[formula,ts]"   # sem [formula]: sem fórmulas; sem [ts]: só Python (os dois avisam no stderr)
 ```
 
 ## Uso
@@ -89,11 +89,21 @@ cpcheck bench gabarito.toml          # mede o review contra um gabarito do seu r
    A busca só casa palavra igual, então antes dela uma chamada curta ao Haiku (~2,5 mil tokens) pede termos de busca para cada função nova: o nome técnico em inglês e português e siglas. É o que liga `_multiplo_do_capital` a `moic`. `--no-expand` pula.
 3. **Uma chamada de julgamento ao Haiku, sem ferramentas**, com cada função e suas candidatas (12 linhas cada, sempre com o final da função); resposta que não aponta uma candidata mostrada é descartada. Num repositório real (7 funções novas): ~14 mil tokens, ~12 s. Pensamento limitado por `CPCHECK_THINKING` (padrão 8000). Rodar de novo sem mudar o código não gasta tokens (resposta guardada no índice local; `--no-cache` pergunta de novo).
 
+### Testes repetidos
+
+- **Teste ou fixture idêntico** (hash): `[copia]`, sem modelo. Fixture vai para o `conftest.py`; teste repetido se apaga.
+- **Mesmo teste, só mudam os valores**, no mesmo arquivo: `[parametrizar]`, sem modelo.
+- **Teste novo parecido com outro:** só o `review` olha, com regra própria (é cópia se apagar não perde cobertura). O hook não avisa: num repositório real, "parecido" entre dois testes era quase sempre caso diferente com o mesmo esqueleto.
+
+### O que o resultado do `review` significa
+
+`[copia]` e `[execucao]` são provas (hash e mesmo resultado); `[haiku]` é julgamento do modelo e pede conferência. Cópia provada que fica no código é "cópia mantida", com o motivo, e não "falso positivo". Função que já chama a existente não é apontada.
+
 ### Hook do Claude Code
 
 Veja [`examples/claude-settings.json`](examples/claude-settings.json). O mesmo comando atende dois eventos:
 
-- **PreToolUse** (Write/Edit/MultiEdit em `.py`): **bloqueia** só quando há evidência forte (`exact`/`struct`) e diz qual função reutilizar.
+- **PreToolUse** (Write/Edit/MultiEdit em Python e TS/JS; edição feita pelo terminal, com `sed` ou script, não passa pelo hook): **bloqueia** só quando há evidência forte (`exact`/`struct`) e diz qual função reutilizar.
 - **PostToolUse**: **avisa** sem bloquear sobre `struct~`, `formula` e `near`.
 
 Renomear uma função não bloqueia (a versão antiga do próprio arquivo não conta). Para **mover**, apague a original antes de escrever a nova.

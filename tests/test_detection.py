@@ -243,13 +243,13 @@ def test_hook_log_registra_silencio_e_funcao_pequena(repo: Path):
 
 def test_hook_log_ignora_nao_python(repo: Path):
     run_hook({"hook_event_name": "PreToolUse", "tool_name": "Write",
-              "tool_input": {"file_path": str(repo / "a.ts"), "content": "x"}})
+              "tool_input": {"file_path": str(repo / "a.md"), "content": "x"}})
     assert _log(repo) == []
 
 
 def test_hook_skips_non_python(repo: Path):
     assert run_hook({"hook_event_name": "PreToolUse", "tool_name": "Write",
-                     "tool_input": {"file_path": str(repo / "a.ts"), "content": ORIGINAL}}) is None
+                     "tool_input": {"file_path": str(repo / "a.md"), "content": ORIGINAL}}) is None
 
 
 # ---- CLI ---------------------------------------------------------------------

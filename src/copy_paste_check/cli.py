@@ -12,6 +12,7 @@ from pathlib import Path
 
 from . import hook
 from . import judge as judge_mod
+from .config import SOURCE_EXT
 from .extract import _words, extract_functions
 from .index import DEFAULT_EXCLUDE, Index, find_root
 
@@ -76,7 +77,7 @@ def _changed_funcs(idx: Index, base: str, min_tokens: int | None = None):
 
 
 def _changed_sources(idx: Index, base: str):
-    """(arquivo, código no merge-base, código na working tree) de cada .py mexido."""
+    """(arquivo, código no merge-base, código na working tree) de cada arquivo de código mexido."""
     mb = _git(idx.root, "merge-base", base, "HEAD").strip()
     olds: dict[str, str] = {}  # caminho atual -> caminho no merge-base (arquivo renomeado não vira "tudo novo")
     for line in _git(idx.root, "diff", "--name-status", "-M", "--diff-filter=AMR", mb).splitlines():
@@ -87,7 +88,7 @@ def _changed_sources(idx: Index, base: str):
     skip = DEFAULT_EXCLUDE + idx.config.exclude  # migration, venv etc. também não contam no diff
     for rel, old in olds.items():
         path = idx.root / rel
-        if not rel.endswith(".py") or any(fnmatch(rel, s) for s in skip) or not path.exists():
+        if not rel.endswith(SOURCE_EXT) or any(fnmatch(rel, s) for s in skip) or not path.exists():
             continue
         try:
             before = _git(idx.root, "show", f"{mb}:{old}")

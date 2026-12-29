@@ -23,9 +23,23 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
+TS_EXT = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+SOURCE_EXT = (".py", *TS_EXT)
+
+
+def is_ts(path: str) -> bool:
+    return path.endswith(TS_EXT)
+
+
+def fence(path: str) -> str:
+    return "ts" if is_ts(path) else "python"
+
+
 def is_test_path(path: str) -> bool:
     """Arquivo de teste pelo padrão do pytest (``backtest.py`` e ``latest.py`` não são teste)."""
     *dirs, name = path.split("/")
+    if is_ts(path):
+        return ".test." in name or ".spec." in name or "__tests__" in dirs
     return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py" or "tests" in dirs
 
 

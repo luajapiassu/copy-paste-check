@@ -1,4 +1,4 @@
-"""Hook do Claude Code para Write/Edit/MultiEdit em arquivos ``.py``.
+"""Hook do Claude Code para Write/Edit/MultiEdit em arquivos Python e TS/JS.
 
 Economia de tokens: o hook não imprime nada quando não há duplicata e, quando
 há, devolve no máximo ``limit`` linhas curtas.
@@ -20,7 +20,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from .config import is_test_name, is_test_path
+from .config import SOURCE_EXT, is_test_name, is_test_path
 from .extract import FunctionInfo, extract_functions
 from .index import Index, Match, find_root
 
@@ -29,7 +29,7 @@ PROVEN = ("cópia provada (o corpo é o mesmo, conferido por hash): não é fals
           "cópia ficar, registre como cópia mantida e o motivo")
 IGNORE_MARK = "cpcheck: ignore"
 
-TEST_HINT = ("Em teste: fixture/helper igual vai para o conftest.py; teste igual, apague; mesma forma com outros "
+TEST_HINT = ("Em teste: fixture/helper igual vai para o conftest.py (em TS, um módulo de helpers); teste igual, apague; mesma forma com outros "
              "valores, junte com parametrize.")
 
 
@@ -84,7 +84,7 @@ def check_change(event: str, tool: str, inp: dict, mode: str, limit: int = 3,
                  response=None, stats: dict | None = None) -> tuple[str, list[str]] | None:
     """Devolve (nível, linhas) — nível é ``block`` ou ``warn`` — ou None."""
     file_path = inp.get("file_path", "")
-    if not file_path.endswith(".py"):
+    if not file_path.endswith(SOURCE_EXT):
         return None
     path = Path(file_path)
     pair = _before_after(event, tool, inp, path, response)

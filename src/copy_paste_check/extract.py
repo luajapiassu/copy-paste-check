@@ -14,6 +14,7 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 
+from .config import is_ts
 from .formula import function_formulas
 
 
@@ -171,6 +172,12 @@ def extract_functions(source: str, path: str, min_tokens: int = 40, formulas: bo
     Fórmulas são mantidas mesmo abaixo do mínimo, porque costumam ser curtas.
     Código que não compila devolve lista vazia (o hook nunca deve travar o agente).
     """
+    if is_ts(path):
+        try:
+            from .extract_ts import extract  # tree-sitter é opcional (extra [ts])
+        except ImportError:
+            return []
+        return extract(source, path, min_tokens)
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
