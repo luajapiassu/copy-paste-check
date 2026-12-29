@@ -24,6 +24,8 @@ from .extract import FunctionInfo, extract_functions
 from .index import Index, Match, find_root
 
 STRONG = {"exact", "struct"}
+PROVEN = ("cópia provada (o corpo é o mesmo, conferido por hash): não é falso positivo. Reutilize a existente; se a "
+          "cópia ficar, registre como cópia mantida e o motivo")
 IGNORE_MARK = "cpcheck: ignore"
 
 
@@ -43,7 +45,10 @@ def _before_after(event: str, tool: str, inp: dict, path: Path, response=None) -
     # o Claude Code manda o conteúdo anterior no PostToolUse (None = arquivo novo): sem isso, reescrever um
     # arquivo com Write tratava todas as funções como novas e repetia os avisos
     if event == "PostToolUse" and isinstance(response, dict) and "originalFile" in response:
-        return response["originalFile"] or "", disk
+        if response["originalFile"] is not None:
+            return response["originalFile"], disk
+        # null em Edit = arquivo grande (medido: acima de ~11 kB), não arquivo novo: desfaz a edição mais abaixo.
+        # Tratar como vazio cobrava o arquivo inteiro a cada edição (55 funções no lugar de 1)
     edits = inp.get("edits") if tool == "MultiEdit" else [inp] if tool == "Edit" else None
     if tool == "Write":
         content = inp.get("content", "")
@@ -157,6 +162,7 @@ def run(stream=sys.stdin) -> int:
     if result is None:
         return 0
     level, lines = result
+    proven = any(f"[{k}]" in line for line in lines for k in STRONG)
     body = "\n".join(f"- {line}" for line in lines)
     if level == "block":
         reason = (
@@ -168,6 +174,8 @@ def run(stream=sys.stdin) -> int:
                                       "permissionDecisionReason": reason}}
     else:
         ctx = f"cpcheck: possível duplicata (avalie reutilizar a existente):\n{body}"
+        if proven:
+            ctx += f"\n[exact]/[struct] = {PROVEN}."
         out = {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": ctx}}
     print(json.dumps(out, ensure_ascii=False))
     return 0

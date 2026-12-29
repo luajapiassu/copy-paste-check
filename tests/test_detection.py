@@ -625,3 +625,55 @@ def test_hook_checa_mesmo_com_indice_travado_por_outro_hook(repo: Path, monkeypa
         outro.rollback()
         outro.close()
     assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+# ---- alarme falso e duplicata descartada como alarme falso (uso real, 2026-12) --------------------------
+
+COPIA_ANTIGA = ORIGINAL.replace("media_ponderada", "wavg") + "\n\ndef outra(a):\n    return a\n"
+
+
+def test_post_edit_sem_original_file_nao_cobra_funcao_antiga(repo: Path, monkeypatch):
+    """Em arquivo grande o Claude Code manda ``originalFile: null`` no Edit: não é arquivo novo."""
+    monkeypatch.setenv("CPCHECK_MODE", "warn")
+    alvo = repo / "antigo.py"
+    alvo.write_text(COPIA_ANTIGA.replace("return a\n", "return a + 1\n"))
+    payload = {"hook_event_name": "PostToolUse", "tool_name": "Edit", "tool_response": {"originalFile": None},
+               "tool_input": {"file_path": str(alvo), "old_string": "    return a\n", "new_string": "    return a + 1\n"}}
+    assert run_hook(payload) is None
+
+
+def test_conta_gigante_nao_derruba_o_scan(repo: Path):
+    """O sympy calcula ``10 ** 5000`` e o texto passa do limite de dígitos do Python."""
+    (repo / "g.py").write_text("def g(a, b):\n    return (a * 10 ** 5000 + b) / (a - b)\n")
+    idx = Index(repo, Config(formula=True))
+    idx.scan()
+    nomes = {q for (q,) in idx.db.execute("SELECT qualname FROM vocab")}
+    idx.close()
+    assert "g" in nomes
+
+
+def test_avisa_formula_ligada_sem_sympy(repo: Path, monkeypatch, capsys):
+    from copy_paste_check import index as index_mod
+    monkeypatch.setattr(index_mod, "_installed", lambda m: False)
+    Index(repo, Config(formula=True)).close()
+    assert "sympy" in capsys.readouterr().err
+
+
+def test_mensagem_de_copia_provada_diz_que_nao_e_falso_positivo(repo: Path, monkeypatch):
+    monkeypatch.setenv("CPCHECK_MODE", "warn")
+    novo = repo / "novo.py"
+    novo.write_text(COPIA_ANTIGA)
+    out = run_hook({"hook_event_name": "PostToolUse", "tool_name": "Write",
+                    "tool_input": {"file_path": str(novo), "content": COPIA_ANTIGA}})
+    ctx = out["hookSpecificOutput"]["additionalContext"]
+    assert "cópia provada" in ctx and "não é falso positivo" in ctx
+
+
+def test_mensagem_de_parecida_nao_afirma_copia(repo: Path, monkeypatch):
+    monkeypatch.setenv("CPCHECK_MODE", "warn")
+    novo = repo / "novo.py"
+    novo.write_text(ORIGINAL.split("def retorno_simples")[0].replace("media_ponderada", "wavg").replace("== 0", "== 7"))
+    out = run_hook({"hook_event_name": "PostToolUse", "tool_name": "Write",
+                    "tool_input": {"file_path": str(novo), "content": novo.read_text()}})
+    ctx = out["hookSpecificOutput"]["additionalContext"]
+    assert "struct~" in ctx and "cópia provada" not in ctx

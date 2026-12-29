@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import importlib.util
 import math
 import os
 import sqlite3
 import subprocess
+import sys
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +28,10 @@ DEFAULT_EXCLUDE = [
 _CODE_FILES = ("extract.py", "formula.py", "minhash.py", "index.py")
 
 
+def _installed(module: str) -> bool:
+    return importlib.util.find_spec(module) is not None  # não importa: o sympy custa ~0,5 s por hook
+
+
 def _fingerprint(config: Config) -> str:
     """Versão do índice = hash do código que decide o que é guardado + config que muda o conteúdo.
 
@@ -35,7 +41,8 @@ def _fingerprint(config: Config) -> str:
     h = hashlib.blake2b(digest_size=8)
     for name in _CODE_FILES:
         h.update((Path(__file__).parent / name).read_bytes())
-    h.update(repr((config.formula, config.near, config.min_tokens, config.formula_exclude)).encode())
+    h.update(repr((config.formula and _installed("sympy"), config.near, config.min_tokens,
+                   config.formula_exclude)).encode())
     return h.hexdigest()
 
 
@@ -114,6 +121,9 @@ class Index:
         self.root = root.resolve()
         self.config = config or Config.load(self.root)
         self.min_tokens = self.config.min_tokens
+        if self.config.formula and not _installed("sympy"):  # ficou um mês desligada sem ninguém notar
+            print("cpcheck: formula = true, mas falta o sympy: fórmulas não são checadas "
+                  "(instale com o extra [formula])", file=sys.stderr)
         db_dir = self.root / ".cpcheck"
         db_dir.mkdir(exist_ok=True)
         if not (db_dir / ".gitignore").exists():  # ninguém precisa lembrar de ignorar o índice
