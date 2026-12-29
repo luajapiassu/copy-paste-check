@@ -7,6 +7,9 @@ há, devolve no máximo ``limit`` linhas curtas.
   motivo em poucas linhas para o agente reutilizar a função existente.
 - ``PostToolUse``: avisa (sem bloquear) sobre ``formula`` e ``near``.
 
+- ``PostToolUse`` de ``Bash``/``PowerShell``: o comando pode ter escrito código (``sed``, script). Compara os
+  arquivos com o que o índice guardava e avisa, inclusive ``exact``/``struct`` (já não dá para bloquear).
+
 ``CPCHECK_MODE=warn`` desliga o bloqueio (tudo vira aviso no PostToolUse).
 Uma ``def`` com ``# cpcheck: ignore`` na mesma linha ou na anterior é ignorada.
 """
@@ -16,8 +19,10 @@ from __future__ import annotations
 import json
 from datetime import datetime
 import os
+import re
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 from .config import SOURCE_EXT, is_test_name, is_test_path
@@ -71,6 +76,12 @@ def _ignored(source_lines: list[str], f: FunctionInfo) -> bool:
     return False
 
 
+def _noise(f: FunctionInfo, m: Match) -> bool:
+    """Testes vizinhos têm o mesmo esqueleto (118 de 2.481 num repositório real, casos diferentes): "parecido"
+    entre dois testes fica para o review julgar."""
+    return m.kind == "near" and is_test_name(f.qualname) and is_test_name(m.qualname)
+
+
 def new_or_changed(before: str, after: str, rel: str, min_tokens: int, formulas: bool = True) -> list[FunctionInfo]:
     old = {(f.qualname, f.h_struct) for f in extract_functions(before, rel, min_tokens, formulas)}
     lines = after.splitlines()
@@ -105,10 +116,7 @@ def check_change(event: str, tool: str, inp: dict, mode: str, limit: int = 3,
         hits: list[tuple[FunctionInfo, Match]] = []
         for f in funcs:
             hits.extend((f, m) for m in idx.query(f, limit=limit)
-                        if (m.path != rel or m.qualname in stays - {f.qualname})
-                        # testes vizinhos têm o mesmo esqueleto (118 de 2.481 num repositório real, casos
-                        # diferentes): "parecido" entre dois testes fica para o review julgar
-                        and not (m.kind == "near" and is_test_name(f.qualname) and is_test_name(m.qualname)))
+                        if (m.path != rel or m.qualname in stays - {f.qualname}) and not _noise(f, m))
     finally:
         idx.close()
     if stats is not None:  # alimenta o hook.log: o que foi checado, mesmo quando nada foi achado
@@ -122,7 +130,11 @@ def check_change(event: str, tool: str, inp: dict, mode: str, limit: int = 3,
         chosen, level = (weak if mode == "block" else hits), "warn"
     if not chosen:
         return None
-    # Uma linha por função nova: a melhor correspondência por extenso, as demais só como caminho.
+    return level, _lines(chosen, limit)
+
+
+def _lines(chosen: list[tuple[FunctionInfo, Match]], limit: int) -> list[str]:
+    """Uma linha por função nova: a melhor correspondência por extenso, as demais só como caminho."""
     grouped: dict[str, list[Match]] = {}
     for f, m in chosen:
         grouped.setdefault(f.qualname, []).append(m)
@@ -131,7 +143,80 @@ def check_change(event: str, tool: str, inp: dict, mode: str, limit: int = 3,
         best = ms[0]
         extra = f"; também em {', '.join(f'{m.path}:{m.lineno}' for m in ms[1:])}" if len(ms) > 1 else ""
         lines.append(f"`{qual}` (nova) ≈ `{best.qualname}` em {best.path}:{best.lineno} [{best.kind}]{extra}")
-    return level, lines
+    if len(grouped) > limit:  # o aviso não se repete: cortar calado perderia o resto
+        lines.append(f"e mais {len(grouped) - limit} funções: rode `cpcheck diff --base origin/main` para ver todas")
+    return lines
+
+
+SHELL_TOOLS = ("Bash", "PowerShell")
+# código que chega por estes comandos não foi escrito agora: só atualiza a base de comparação
+GIT_MOVES = re.compile(r"\bgit\b[^|;&\n]*\b(checkout|switch|pull|merge|rebase|reset|stash|cherry-pick|revert|worktree"
+                       r"|restore|am|clone)\b")
+# cd/pushd/Set-Location/git -C <pasta>, ou um arquivo de código citado
+PLACES = re.compile(r"(?:\b(cd|pushd|Set-Location)|-C)\s+(\"[^\"]+\"|'[^']+'|[^\s;&|]+)"
+                    r"|([^\s\"';&|=()]+\.(?:py|[cm]?[jt]sx?))\b")
+RECENT = 600  # segundos: teto de um comando; arquivo mais velho que isso foi mexido fora da sessão
+MAX_FILES = 20  # mais que isso é gerador, formatador ou cópia de pasta, não função escrita agora
+
+
+def _roots(command: str, cwd: Path) -> list[Path]:
+    """Checkouts que o comando pode ter mexido: o da sessão e os citados (``cd .worktrees/x && …``)."""
+    here, found = cwd, [cwd]
+    for m in PLACES.finditer(command):
+        text = re.sub(r"^/([a-zA-Z])/", r"\1:/", (m[2] or m[3]).strip("\"'"))  # /c/Users do Git Bash
+        try:
+            place = here / Path(text).expanduser()
+            if not place.exists():
+                continue
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if m[1]:
+            here = place
+        found.append(place if place.is_dir() else place.parent)
+    roots = dict.fromkeys(find_root(p.resolve()) for p in found)
+    return [r for r in roots if (r / ".git").exists() or (r / ".cpcheck").exists()][:3]
+
+
+def _written(root: Path, report: bool, limit: int) -> tuple[list[tuple[FunctionInfo, Match]], dict]:
+    """(achados, números para o log) do que mudou em ``root`` desde a última vez que o índice olhou."""
+    idx = Index(root)
+    try:
+        files = dict(idx.db.execute("SELECT path, sha FROM files"))
+        funcs = set(idx.db.execute("SELECT path, qualname, h_struct FROM functions"))
+        try:
+            idx.scan()
+        except sqlite3.OperationalError:  # outro hook gravando: ele mesmo está olhando a mudança
+            idx.db.rollback()
+            return [], {}
+        now = time.time()
+        changed = [p for p, sha in idx.db.execute("SELECT path, sha FROM files") if files.get(p) != sha
+                   and now - (root / p).stat().st_mtime < RECENT]
+        if not files or not changed or not report or len(changed) > MAX_FILES:  # sem base ainda, ou nada a cobrar
+            return [], {}
+        hits, checked = [], 0
+        for rel in changed:
+            source = (root / rel).read_text(encoding="utf-8", errors="replace")
+            lines = source.splitlines()
+            for f in extract_functions(source, rel, idx.min_tokens, idx.config.formula):
+                if (rel, f.qualname, f.h_struct) in funcs or _ignored(lines, f):
+                    continue
+                checked += 1
+                hits.extend((f, m) for m in idx.query(f, limit=limit) if not _noise(f, m))
+    finally:
+        idx.close()
+    return hits, {"root": root, "arquivo": ", ".join(changed), "checadas": checked,
+                  "achados": sorted({m.kind for _, m in hits})}
+
+
+def check_shell(command: str, cwd: Path, limit: int = 3) -> list[tuple[list[str], dict]]:
+    """Um par (linhas do aviso, números para o log) por checkout em que o comando escreveu código."""
+    report = not GIT_MOVES.search(command)
+    out = []
+    for root in _roots(command, cwd):
+        hits, stats = _written(root, report, limit)
+        if stats:
+            out.append((_lines(hits, limit), stats))
+    return out
 
 
 def _log(stats: dict, event: str, mode: str, level: str) -> None:
@@ -148,6 +233,33 @@ def _log(stats: dict, event: str, mode: str, level: str) -> None:
         pass
 
 
+def _warning(lines: list[str], in_test: bool) -> dict:
+    ctx = "cpcheck: possível duplicata (avalie reutilizar a existente):\n" + "\n".join(f"- {line}" for line in lines)
+    if any(f"[{k}]" in line for line in lines for k in STRONG):
+        ctx += f"\n[exact]/[struct] = {PROVEN}."
+    if in_test:
+        ctx += f"\n{TEST_HINT}"
+    return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": ctx}}
+
+
+def _run_shell(payload: dict, mode: str) -> int:
+    command = (payload.get("tool_input") or {}).get("command") or ""
+    try:
+        results = check_shell(command, Path(payload.get("cwd") or os.getcwd()))
+    except Exception as exc:  # o hook nunca pode travar o agente
+        print(f"cpcheck: erro ignorado ({type(exc).__name__}: {exc})", file=sys.stderr)
+        return 0
+    lines: list[str] = []
+    in_test = False
+    for found, stats in results:
+        _log(stats, "PostToolUse:terminal", mode, "warn" if found else "")
+        lines += found
+        in_test |= bool(found) and any(is_test_path(p) for p in stats["arquivo"].split(", "))
+    if lines:
+        print(json.dumps(_warning(lines, in_test), ensure_ascii=False))
+    return 0
+
+
 def run(stream=sys.stdin) -> int:
     try:
         payload = json.load(stream)
@@ -155,9 +267,11 @@ def run(stream=sys.stdin) -> int:
         return 0
     event = payload.get("hook_event_name", "PreToolUse")
     tool = payload.get("tool_name", "")
+    mode = os.environ.get("CPCHECK_MODE", "block")
+    if tool in SHELL_TOOLS and event == "PostToolUse":
+        return _run_shell(payload, mode)
     if tool not in ("Write", "Edit", "MultiEdit"):
         return 0
-    mode = os.environ.get("CPCHECK_MODE", "block")
     stats: dict = {}
     try:
         result = check_change(event, tool, payload.get("tool_input") or {}, mode,
@@ -169,7 +283,6 @@ def run(stream=sys.stdin) -> int:
     if result is None:
         return 0
     level, lines = result
-    proven = any(f"[{k}]" in line for line in lines for k in STRONG)
     body = "\n".join(f"- {line}" for line in lines)
     if level == "block":
         reason = (
@@ -180,11 +293,6 @@ def run(stream=sys.stdin) -> int:
         out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                       "permissionDecisionReason": reason}}
     else:
-        ctx = f"cpcheck: possível duplicata (avalie reutilizar a existente):\n{body}"
-        if proven:
-            ctx += f"\n[exact]/[struct] = {PROVEN}."
-        if is_test_path(stats["arquivo"]):
-            ctx += f"\n{TEST_HINT}"
-        out = {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": ctx}}
+        out = _warning(lines, is_test_path(stats["arquivo"]))
     print(json.dumps(out, ensure_ascii=False))
     return 0

@@ -103,8 +103,9 @@ cpcheck bench gabarito.toml          # mede o review contra um gabarito do seu r
 
 Veja [`examples/claude-settings.json`](examples/claude-settings.json). O mesmo comando atende dois eventos:
 
-- **PreToolUse** (Write/Edit/MultiEdit em Python e TS/JS; edição feita pelo terminal, com `sed` ou script, não passa pelo hook): **bloqueia** só quando há evidência forte (`exact`/`struct`) e diz qual função reutilizar.
+- **PreToolUse** (Write/Edit/MultiEdit em Python e TS/JS): **bloqueia** só quando há evidência forte (`exact`/`struct`) e diz qual função reutilizar.
 - **PostToolUse**: **avisa** sem bloquear sobre `struct~`, `formula` e `near`.
+- **PostToolUse** de Bash/PowerShell: **avisa** sobre função nova escrita pelo terminal (`sed`, script), comparando com o que o índice guardava antes do comando. Código que chega por `git pull`/`checkout`/`merge` não é cobrado.
 
 Renomear uma função não bloqueia (a versão antiga do próprio arquivo não conta). Para **mover**, apague a original antes de escrever a nova.
 
