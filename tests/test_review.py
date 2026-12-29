@@ -528,3 +528,75 @@ def test_execucao_so_prova_quando_as_duas_respondem_as_mesmas_entradas(tmp_path:
             "    return float(v.replace('R$', '').replace('.', '').replace(',', '.'))\n")
     found = execfp.matches(tmp_path, ["a.py"], {"novo.py": nova}, python=sys.executable)
     assert [m.kind for ms in found.values() for m in ms] in ([], ["execucao~"])
+
+
+# ---- testes repetidos ------------------------------------------------------------------------------------
+
+TESTE = '''
+def test_soma_da_carteira(client):
+    client.post("/carteira", json={"ativo": "LFT", "peso": 50})
+    client.post("/carteira", json={"ativo": "NTNB", "peso": 50})
+    corpo = client.get("/carteira").json()
+    assert corpo["total"] == 100
+    assert [i["ativo"] for i in corpo["itens"]] == ["LFT", "NTNB"]
+'''
+
+
+def _com_teste_existente(idx, novo: str, rel: str):
+    (idx.root / "tests").mkdir(exist_ok=True)
+    (idx.root / "tests" / "test_a.py").write_text(TESTE, encoding="utf-8")
+    if rel == "tests/test_a.py":
+        return _mexidas(idx, TESTE + novo, rel), {(rel, "test_novo")}
+    return _mexidas(idx, novo, rel), None
+
+
+def test_teste_copiado_e_provado_sem_modelo(idx):
+    novo = TESTE.replace("test_soma_da_carteira", "test_novo").replace("corpo", "resp")
+    changed, _ = _com_teste_existente(idx, novo, "tests/test_b.py")
+    (f,) = judge.review(idx, changed, runner=_nao_chama, execute=False)
+    assert (f.qualname, f.canonica.qualname, f.origem) == ("test_novo", "test_soma_da_carteira", "copia")
+    assert "conftest" not in f.ressalva and "apague" in f.ressalva
+
+
+def test_fixture_copiada_sugere_conftest(idx):
+    fixture = '''
+        @pytest.fixture
+        def {n}(monkeypatch):
+            chave = b"0" * 32
+            monkeypatch.setattr(relogio, "_agora", lambda: chave)
+            monkeypatch.setattr(relogio, "_fuso", lambda: "local")
+            yield chave
+            relogio.restaurar()
+    '''
+    (idx.root / "tests").mkdir()
+    (idx.root / "tests" / "test_a.py").write_text(textwrap.dedent(fixture.format(n="relogio_fixo")))
+    changed = _mexidas(idx, fixture.format(n="local"), "tests/test_b.py")
+    (f,) = judge.review(idx, changed, runner=_nao_chama, execute=False)
+    assert (f.canonica.qualname, f.origem) == ("relogio_fixo", "copia") and "conftest" in f.ressalva
+
+
+def test_mesmo_teste_com_outros_valores_e_para_parametrizar(idx):
+    novo = TESTE.replace("test_soma_da_carteira", "test_novo").replace("50", "40").replace("100", "80")
+    changed, _ = _com_teste_existente(idx, novo, "tests/test_a.py")
+    changed = [(rel, [f for f in fs if f.qualname == "test_novo"]) for rel, fs in changed]
+    (f,) = judge.review(idx, changed, runner=_nao_chama, execute=False)
+    assert (f.canonica.qualname, f.origem) == ("test_soma_da_carteira", "parametrizar")
+
+
+def test_teste_parecido_vai_ao_modelo_com_a_regra_de_teste(idx):
+    novo = TESTE.replace("test_soma_da_carteira", "test_novo") + '    assert corpo["itens"]\n'
+    changed, _ = _com_teste_existente(idx, novo, "tests/test_b.py")
+    vistos = []
+
+    def runner(prompt, system, *a):
+        vistos.append((prompt, system))
+        return "1 | mesma verificação | USAR tests/test_a.py:2 test_soma_da_carteira"
+
+    (f,) = judge.review(idx, changed, runner=runner, execute=False)
+    assert len(vistos) == 1 and "NOVA: test_novo" in vistos[0][0] and "test_*" in vistos[0][1]
+    assert (f.canonica.qualname, f.origem) == ("test_soma_da_carteira", "haiku")
+
+
+def test_teste_sem_parecido_nao_gasta_modelo(idx):
+    changed = _mexidas(idx, "def test_vol(serie):\n    assert vol_trailing(serie, 252) == approx(0.15)\n", "tests/test_b.py")
+    assert judge.review(idx, changed, runner=_nao_chama, execute=False, expand=True) == []

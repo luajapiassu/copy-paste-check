@@ -29,6 +29,11 @@ def is_test_path(path: str) -> bool:
     return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py" or "tests" in dirs
 
 
+def is_test_name(qualname: str) -> bool:
+    """O teste em si (``test_*``), não a fixture ou o helper do arquivo de teste."""
+    return qualname.rsplit(".", 1)[-1].startswith("test")
+
+
 @dataclass(slots=True)
 class Config:
     exclude: list[str] = field(default_factory=list)

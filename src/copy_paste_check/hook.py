@@ -20,6 +20,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from .config import is_test_name, is_test_path
 from .extract import FunctionInfo, extract_functions
 from .index import Index, Match, find_root
 
@@ -27,6 +28,9 @@ STRONG = {"exact", "struct"}
 PROVEN = ("cópia provada (o corpo é o mesmo, conferido por hash): não é falso positivo. Reutilize a existente; se a "
           "cópia ficar, registre como cópia mantida e o motivo")
 IGNORE_MARK = "cpcheck: ignore"
+
+TEST_HINT = ("Em teste: fixture/helper igual vai para o conftest.py; teste igual, apague; mesma forma com outros "
+             "valores, junte com parametrize.")
 
 
 def _apply_edits(text: str, edits: list[dict], reverse: bool = False) -> str:
@@ -101,7 +105,10 @@ def check_change(event: str, tool: str, inp: dict, mode: str, limit: int = 3,
         hits: list[tuple[FunctionInfo, Match]] = []
         for f in funcs:
             hits.extend((f, m) for m in idx.query(f, limit=limit)
-                        if m.path != rel or m.qualname in stays - {f.qualname})
+                        if (m.path != rel or m.qualname in stays - {f.qualname})
+                        # testes vizinhos têm o mesmo esqueleto (118 de 2.481 num repositório real, casos
+                        # diferentes): "parecido" entre dois testes fica para o review julgar
+                        and not (m.kind == "near" and is_test_name(f.qualname) and is_test_name(m.qualname)))
     finally:
         idx.close()
     if stats is not None:  # alimenta o hook.log: o que foi checado, mesmo quando nada foi achado
@@ -176,6 +183,8 @@ def run(stream=sys.stdin) -> int:
         ctx = f"cpcheck: possível duplicata (avalie reutilizar a existente):\n{body}"
         if proven:
             ctx += f"\n[exact]/[struct] = {PROVEN}."
+        if is_test_path(stats["arquivo"]):
+            ctx += f"\n{TEST_HINT}"
         out = {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": ctx}}
     print(json.dumps(out, ensure_ascii=False))
     return 0

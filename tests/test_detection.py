@@ -677,3 +677,24 @@ def test_mensagem_de_parecida_nao_afirma_copia(repo: Path, monkeypatch):
                     "tool_input": {"file_path": str(novo), "content": novo.read_text()}})
     ctx = out["hookSpecificOutput"]["additionalContext"]
     assert "struct~" in ctx and "cópia provada" not in ctx
+
+
+def test_hook_nao_avisa_teste_so_parecido(repo: Path, monkeypatch):
+    """Casos diferentes têm o mesmo esqueleto: ``near`` entre dois testes é ruído no hook (fica para o review)."""
+    monkeypatch.setenv("CPCHECK_MODE", "warn")
+    corpo = ('def {n}(client):\n    client.post("/carteira", json={{"ativo": "LFT", "peso": 50}})\n'
+             '    client.post("/carteira", json={{"ativo": "NTNB", "peso": 50}})\n'
+             '    corpo = client.get("/carteira").json()\n    assert corpo["total"] == 100\n'
+             '    assert [i["ativo"] for i in corpo["itens"]] == ["LFT", "NTNB"]\n')
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_a.py").write_text(corpo.format(n="test_a"))
+    novo = repo / "tests" / "test_b.py"
+
+    def roda(texto):
+        novo.write_text(texto)
+        return run_hook({"hook_event_name": "PostToolUse", "tool_name": "Write",
+                         "tool_input": {"file_path": str(novo), "content": texto}})
+
+    assert roda(corpo.format(n="test_b") + '    assert corpo["itens"]\n') is None
+    assert "[near]" in str(roda(corpo.format(n="monta") + '    assert corpo["itens"]\n'))  # helper continua valendo
+    assert "[exact]" in str(roda(corpo.format(n="test_c")))

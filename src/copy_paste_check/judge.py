@@ -20,9 +20,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 
-from .config import is_test_path
+from .config import is_test_name, is_test_path
 from .extract import FunctionInfo, _words, extract_functions
-from .hook import PROVEN, STRONG
+from .hook import PROVEN, STRONG, TEST_HINT
 from .index import Index, Match
 
 MODEL = "haiku"
@@ -127,7 +127,10 @@ REVIEW_SYSTEM = (
     "ou o efeito é outro: outra regra, outra unidade ou outro produto (dias corridos x dias úteis, semanal x "
     "diário, renda fixa x fundo), outra operação sobre o mesmo dado (ler x gravar, criar x apagar, listar x "
     "buscar um), outra entidade ou tabela, ou só o mesmo esqueleto (CRUD, endpoint, delete+404) sobre coisas "
-    "diferentes. A própria função nova nunca é resposta. Saída: uma linha por item, exatamente: "
+    "diferentes. Para teste (test_*) a pergunta é outra: USAR só se apagar o novo não perde cobertura (mesmo "
+    "comportamento, mesma situação). Trocar só o valor do exemplo (90 por 80, 'petro' por 'vale') ou somar um assert "
+    "óbvio continua sendo a mesma situação = USAR; outro ramo, outro campo que dá erro ou outro alvo = NAO EXISTE, "
+    "por mais parecido que seja o código. A própria função nova nunca é resposta. Saída: uma linha por item, exatamente: "
     "'<n> | nome da candidata mais próxima e a diferença dela no resultado ou no efeito, ou \"nenhuma\" (até 20 "
     "palavras) | USAR arq:linha nome' ou a mesma linha terminando em '| NAO EXISTE'. O veredito vem por último e "
     "segue do que você acabou de escrever: diferença das que não contam, ou nenhuma (você escreveu 'faz o mesmo', "
@@ -146,11 +149,7 @@ class Finding:
     lineno: int
     canonica: Match | None
     ressalva: str = ""
-    origem: str = "haiku"  # haiku | execucao | copia | descartada
-
-
-def _is_test(qualname: str) -> bool:
-    return qualname.rsplit(".", 1)[-1].startswith("test")
+    origem: str = "haiku"  # haiku | execucao | copia | parametrizar | descartada
 
 
 def _parse_review(text: str) -> dict[int, tuple[str, str]]:
@@ -256,12 +255,19 @@ def _delegates(idx: Index, f: FunctionInfo, m: Match) -> bool:
     return bool(got and _mentions(got[0], f.qualname))
 
 
-def _proven(idx: Index, items: list) -> tuple[list[Finding], list]:
-    """Separa o que o hash já prova (``exact``/``struct``): sai como ``copia``, sem gastar modelo."""
+def _proven(idx: Index, items: list, novas: set[tuple[str, str]] | None) -> tuple[list[Finding], list]:
+    """Separa o que o hash já prova, sem gastar modelo: ``copia`` (``exact``/``struct``) e, entre testes novos do
+    mesmo arquivo, ``parametrizar`` (mesma forma, só os valores mudam)."""
     out, rest, pairs = [], [], set()
     pr = {(rel, f.qualname) for rel, f in items}
     for rel, f in items:
-        same = [m for m in idx.query(f, limit=50) if m.kind in STRONG]
+        hits = idx.query(f, limit=50)
+        same, kind, why = [m for m in hits if m.kind in STRONG], "copia", PROVEN
+        if is_test_path(rel):
+            why += ". Teste igual: apague um" if is_test_name(f.qualname) else ". Fixture/helper: mova para o conftest.py"
+        if not same and is_test_name(f.qualname) and (novas is None or (rel, f.qualname) in novas):
+            same = [m for m in hits if m.kind == "struct~" and m.path == rel and is_test_name(m.qualname)]
+            kind, why = "parametrizar", "mesmo teste, só mudam os valores: junte com parametrize"
         if not same:
             rest.append((rel, f))
             continue
@@ -270,7 +276,7 @@ def _proven(idx: Index, items: list) -> tuple[list[Finding], list]:
         if pair not in pairs:  # duas novas iguais entre si: uma linha, não duas
             pairs.add(pair)
             more = f" (+{len(same) - 1} iguais no repositório)" if len(same) > 1 else ""
-            out.append(Finding(rel, f.qualname, f.lineno, best, PROVEN + more, "copia"))
+            out.append(Finding(rel, f.qualname, f.lineno, best, why + more, kind))
     return out, rest
 
 
@@ -282,19 +288,23 @@ def review(idx: Index, changed, runner: Runner = run_claude, k: int = 8, execute
            novas: set[tuple[str, str]] | None = None, expand: bool = False) -> list[Finding]:
     """``changed``: [(path, [FunctionInfo novas/alteradas])]. Uma chamada ao Haiku, sem ferramentas.
 
-    Teste (``test_*``) fica de fora; helper de teste entra. Item que a execução já decidiu não vai ao modelo.
+    Item que o hash ou a execução já decidiu não vai ao modelo. Teste (``test_*``) novo só vai se houver outro
+    teste parecido no índice (``near``).
     Busca por vocabulário só para função **nova** (``novas``; None = todas) fora de arquivo de teste: duplicata
     de função alterada já existia antes do PR, então ela só vai ao modelo se o índice achar par.
     ``expand``: uma chamada curta antes pede termos de busca ao modelo (nome em outro idioma, sigla).
     """
     items = [(rel, f) for rel, funcs in changed for f in funcs
-             if not _is_test(f.qualname) and f.n_tokens >= REVIEW_MIN_TOKENS]
+             if f.n_tokens >= REVIEW_MIN_TOKENS]
     pr = {(rel, f.qualname) for rel, funcs in changed for f in funcs}
-    out, items = _proven(idx, items)
+    out, items = _proven(idx, items, novas)
+    # teste alterado que já era parecido com outro não foi criado pelo PR
+    items = [(rel, f) for rel, f in items
+             if not is_test_name(f.qualname) or novas is None or (rel, f.qualname) in novas]
     quase: dict[tuple[str, str], list[Match]] = {}
     if execute and items:
         from . import execfp  # import tardio: só quem executa paga
-        news = {rel: (idx.root / rel).read_text(encoding="utf-8", errors="replace") for rel in {r for r, _ in items}}
+        news = {rel: (idx.root / rel).read_text(encoding="utf-8", errors="replace") for rel in {r for r, f in items if not is_test_name(f.qualname)}}
         paths = [p for (p,) in idx.db.execute("SELECT path FROM files") if not is_test_path(p)]
         by_exec = execfp.matches(idx.root, paths, news)
         rest = []
@@ -308,7 +318,8 @@ def review(idx: Index, changed, runner: Runner = run_claude, k: int = 8, execute
                 rest.append((rel, f))
         items = rest
     def is_new(rel: str, f: FunctionInfo) -> bool:
-        return (novas is None or (rel, f.qualname) in novas) and not is_test_path(rel)
+        return ((novas is None or (rel, f.qualname) in novas) and not is_test_path(rel)
+                and not is_test_name(f.qualname))
 
     to_expand = [(rel, f) for rel, f in items if is_new(rel, f)] if expand else []
     termos = _expand(idx, to_expand, runner) if to_expand else {}
