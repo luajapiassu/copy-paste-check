@@ -157,3 +157,18 @@ def test_sem_tree_sitter_avisa_e_segue_so_com_python(repo: Path, monkeypatch, ca
 
 def test_codigo_ts_quebrado_nao_trava():
     assert isinstance(extract_functions("const x = (((", "x.ts", 1), list)
+
+
+def test_review_pula_funcao_curta_presa_ao_componente(repo: Path):
+    """``const set = (x) => setForm((f) => ({...f, ...x}))`` usa o estado do componente: não dá para importar."""
+    corpo = "const set = (p) => setForm((f) => ({ ...f, ...p }));"
+    (repo / "A.tsx").write_text(f"export function A() {{ {corpo} return <Form set={{set}} />; }}")
+    novo = f"export function Tela() {{ {corpo} return <Lista onMuda={{set}} cor=\"x\" />; }}\n{corpo.replace('set =', 'solta =')}"
+    (repo / "B.tsx").write_text(novo)
+    idx = Index(repo)
+    idx.scan()
+    vistos = []
+    judge.review(idx, [("B.tsx", extract_functions(novo, "B.tsx", 1, False))],
+                 runner=lambda p, *a: vistos.append(p) or "", execute=False)
+    idx.close()
+    assert "NOVA: solta" in vistos[0] and "NOVA: Tela.set" not in vistos[0]

@@ -76,6 +76,7 @@ FIRST = {"P": P, "R": R, "R2": R2, "Ra": R.to_numpy(), "Pa": P.to_numpy(), "Rl":
          # textos: cada um separa um tratamento (caixa, espaço duplo, acento, pontuação, dígito verificador)
          "s0": "  Fulano.Silva@Exemplo.Com.BR ", "s1": "11.222.333/0001-81", "s2": "529.982.247-25",
          "s3": "R$ 1.234,56", "s4": " São  João (Ação) ", "s5": "11222333000181", "s6": "-12,5%", "s7": "",
+         "s9": "linha 1\nlinha 2",  # separa quem valida "uma linha só" de quem só tira espaço
          "s8": " " + "Relatório Macro — Out/2026 " * 6}
 REST = {"None": None, "21": 21, "252": 252, "x": 0.05, "P": P, "R": R, "d2": pd.Timestamp("2024-06-28")}
 COLS = [R2.to_numpy(), np.abs(R2.to_numpy()) * 1e4, P.to_numpy()[:250], np.arange(250.0), -R2.to_numpy()]
@@ -227,7 +228,7 @@ def matches(root: Path, paths: list[str], new: dict[str, str], python: str | Non
             # uma só roda em 4 entradas (só número) e a outra em 20 (número e texto): igual no pouco em comum
             # é pista, não prova
             # uma lê "1.234,56" e a outra dá erro ali (parser x float()): coincidir nos números não prova.
-            # Só entradas de texto (s0…s8): nas numéricas, aceitar lista ou None a mais não muda a conta. E só compara entradas com o mesmo nº de argumentos: parâmetro opcional a mais não conta contra.
+            # Só entradas de texto (s0…s9): nas numéricas, aceitar lista ou None a mais não muda a conta. E só compara entradas com o mesmo nº de argumentos: parâmetro opcional a mais não conta contra.
             sizes = {k.count("|") for k in fps[key]} & {k.count("|") for k in fp}
             answers = [{k for k, v in side.items() if v != NA and k[0] == "s" and k.count("|") in sizes} for side in (fps[key], fp)]
             wide = max(sum(v != NA for v in fps[key].values()), sum(v != NA for v in fp.values()))

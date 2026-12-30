@@ -246,6 +246,12 @@ def _mentions(f: FunctionInfo, qualname: str) -> bool:
     return name in f.tokens or f".{name}" in f.tokens
 
 
+def _bound_to_component(rel: str, f: FunctionInfo, min_tokens: int) -> bool:
+    """Função curta declarada dentro de outra em TS (``const set = …`` do componente): mexe no estado dele e não
+    dá para importar. Eram metade dos itens de um PR de tela."""
+    return is_ts(rel) and "." in f.qualname and not is_test_name(f.qualname) and f.n_tokens < min_tokens
+
+
 def _delegates(idx: Index, f: FunctionInfo, m: Match) -> bool:
     """Uma já chama a outra: é reúso, não cópia. Era a maior fonte de alarme falso no uso real (casca que
     resolve um parâmetro e chama a existente; rota que passou a chamar a função extraída dela)."""
@@ -295,7 +301,7 @@ def review(idx: Index, changed, runner: Runner = run_claude, k: int = 8, execute
     ``expand``: uma chamada curta antes pede termos de busca ao modelo (nome em outro idioma, sigla).
     """
     items = [(rel, f) for rel, funcs in changed for f in funcs
-             if f.n_tokens >= REVIEW_MIN_TOKENS]
+             if f.n_tokens >= REVIEW_MIN_TOKENS and not _bound_to_component(rel, f, idx.min_tokens)]
     pr = {(rel, f.qualname) for rel, funcs in changed for f in funcs}
     out, items = _proven(idx, items, novas)
     # teste alterado que já era parecido com outro não foi criado pelo PR
@@ -361,6 +367,9 @@ def review(idx: Index, changed, runner: Runner = run_claude, k: int = 8, execute
         # candidata listada em outro item da mesma chamada também vale: existe e o modelo viu o código dela
         pick = _pick(choice, cands) or _pick(choice, [c for _, _, cs in asks for c in cs
                                                       if (c.path, c.qualname) != (rel, f.qualname)])
+        if pick and _delegates(idx, f, pick):
+            out.append(Finding(rel, f.qualname, f.lineno, None, f"já usa {pick.qualname}", "haiku"))
+            continue
         if not pick and re.search(rf"\b{re.escape(f.qualname.rsplit('.', 1)[-1])}\b", choice):
             out.append(Finding(rel, f.qualname, f.lineno, None, "apontou a própria função", "haiku"))
             continue

@@ -520,12 +520,19 @@ def test_existente_que_chama_a_nova_nao_e_duplicata(idx):
     assert all("rota_limpar" not in p for p in vistos)
 
 
-def test_execucao_so_prova_quando_as_duas_respondem_as_mesmas_entradas(tmp_path: Path):
-    """``float(v)`` e o parser de "1.234,56" coincidem nos números e só um lê o texto: pista, não prova."""
+@pytest.mark.parametrize("existente,nova", [
+    # ``float(v)`` e o parser de "1.234,56" coincidem nos números, e só um lê o texto
+    ("def _num(v):\n    return float(v) * 1.0\n",
+     "def le_numero(v):\n    if isinstance(v, (int, float)):\n        return float(v)\n"
+     "    return float(v.replace('R$', '').replace('.', '').replace(',', '.'))\n"),
+    # um só tira espaço, o outro recusa vazio e mais de uma linha
+    ("def _texto(v):\n    if not isinstance(v, str):\n        return None\n    v = v.strip()\n    return v or None\n",
+     "def assunto(s):\n    s = s.strip()\n    if not s or '\\n' in s:\n        raise ValueError('uma linha')\n"
+     "    return s\n"),
+], ids=["float x parser", "strip x validador"])
+def test_execucao_so_prova_quando_as_duas_respondem_as_mesmas_entradas(tmp_path: Path, existente, nova):
     pytest.importorskip("pandas")
-    (tmp_path / "a.py").write_text("def _num(v):\n    return float(v) * 1.0\n")
-    nova = ("def le_numero(v):\n    if isinstance(v, (int, float)):\n        return float(v)\n"
-            "    return float(v.replace('R$', '').replace('.', '').replace(',', '.'))\n")
+    (tmp_path / "a.py").write_text(existente)
     found = execfp.matches(tmp_path, ["a.py"], {"novo.py": nova}, python=sys.executable)
     assert [m.kind for ms in found.values() for m in ms] in ([], ["execucao~"])
 
@@ -600,3 +607,24 @@ def test_teste_parecido_vai_ao_modelo_com_a_regra_de_teste(idx):
 def test_teste_sem_parecido_nao_gasta_modelo(idx):
     changed = _mexidas(idx, "def test_vol(serie):\n    assert vol_trailing(serie, 252) == approx(0.15)\n", "tests/test_b.py")
     assert judge.review(idx, changed, runner=_nao_chama, execute=False, expand=True) == []
+
+
+def test_modelo_que_aponta_funcao_ja_chamada_pela_nova_nao_vale(idx):
+    """A existente saiu das candidatas deste item, mas aparece em outro item da mesma chamada."""
+    changed = _mexidas(idx, '''
+        def _fold_ou_vazio(texto):
+            """fold do nome do cliente, para salvar cliente."""
+            if texto is None:
+                return ""
+            return calc.fold(texto)
+
+
+        def _tira_acento(s):
+            """fold sem acento."""
+            n = unicodedata.normalize("NFKD", s or "")
+            return "".join(c for c in n if not unicodedata.combining(c)).lower().strip()
+    ''')
+    resposta = "1 | mesma coisa | USAR shared/calc.py:8 fold\n2 | lower x casefold | USAR shared/calc.py:8 fold"
+    got = {f.qualname: f.canonica and f.canonica.qualname
+           for f in judge.review(idx, changed, runner=lambda *a: resposta, execute=False)}
+    assert got == {"_fold_ou_vazio": None, "_tira_acento": "fold"}
