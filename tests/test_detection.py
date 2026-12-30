@@ -243,13 +243,13 @@ def test_hook_log_registra_silencio_e_funcao_pequena(repo: Path):
 
 def test_hook_log_ignora_nao_python(repo: Path):
     run_hook({"hook_event_name": "PreToolUse", "tool_name": "Write",
-              "tool_input": {"file_path": str(repo / "a.ts"), "content": "x"}})
+              "tool_input": {"file_path": str(repo / "a.md"), "content": "x"}})
     assert _log(repo) == []
 
 
 def test_hook_skips_non_python(repo: Path):
     assert run_hook({"hook_event_name": "PreToolUse", "tool_name": "Write",
-                     "tool_input": {"file_path": str(repo / "a.ts"), "content": ORIGINAL}}) is None
+                     "tool_input": {"file_path": str(repo / "a.md"), "content": ORIGINAL}}) is None
 
 
 # ---- CLI ---------------------------------------------------------------------
@@ -625,3 +625,76 @@ def test_hook_checa_mesmo_com_indice_travado_por_outro_hook(repo: Path, monkeypa
         outro.rollback()
         outro.close()
     assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+# ---- alarme falso e duplicata descartada como alarme falso (uso real, 2026-12) --------------------------
+
+COPIA_ANTIGA = ORIGINAL.replace("media_ponderada", "wavg") + "\n\ndef outra(a):\n    return a\n"
+
+
+def test_post_edit_sem_original_file_nao_cobra_funcao_antiga(repo: Path, monkeypatch):
+    """Em arquivo grande o Claude Code manda ``originalFile: null`` no Edit: não é arquivo novo."""
+    monkeypatch.setenv("CPCHECK_MODE", "warn")
+    alvo = repo / "antigo.py"
+    alvo.write_text(COPIA_ANTIGA.replace("return a\n", "return a + 1\n"))
+    payload = {"hook_event_name": "PostToolUse", "tool_name": "Edit", "tool_response": {"originalFile": None},
+               "tool_input": {"file_path": str(alvo), "old_string": "    return a\n", "new_string": "    return a + 1\n"}}
+    assert run_hook(payload) is None
+
+
+def test_conta_gigante_nao_derruba_o_scan(repo: Path):
+    """O sympy calcula ``10 ** 5000`` e o texto passa do limite de dígitos do Python."""
+    (repo / "g.py").write_text("def g(a, b):\n    return (a * 10 ** 5000 + b) / (a - b)\n")
+    idx = Index(repo, Config(formula=True))
+    idx.scan()
+    nomes = {q for (q,) in idx.db.execute("SELECT qualname FROM vocab")}
+    idx.close()
+    assert "g" in nomes
+
+
+def test_avisa_formula_ligada_sem_sympy(repo: Path, monkeypatch, capsys):
+    from copy_paste_check import index as index_mod
+    monkeypatch.setattr(index_mod, "_installed", lambda m: False)
+    Index(repo, Config(formula=True)).close()
+    assert "sympy" in capsys.readouterr().err
+
+
+def test_mensagem_de_copia_provada_diz_que_nao_e_falso_positivo(repo: Path, monkeypatch):
+    monkeypatch.setenv("CPCHECK_MODE", "warn")
+    novo = repo / "novo.py"
+    novo.write_text(COPIA_ANTIGA)
+    out = run_hook({"hook_event_name": "PostToolUse", "tool_name": "Write",
+                    "tool_input": {"file_path": str(novo), "content": COPIA_ANTIGA}})
+    ctx = out["hookSpecificOutput"]["additionalContext"]
+    assert "cópia provada" in ctx and "não é falso positivo" in ctx
+
+
+def test_mensagem_de_parecida_nao_afirma_copia(repo: Path, monkeypatch):
+    monkeypatch.setenv("CPCHECK_MODE", "warn")
+    novo = repo / "novo.py"
+    novo.write_text(ORIGINAL.split("def retorno_simples")[0].replace("media_ponderada", "wavg").replace("== 0", "== 7"))
+    out = run_hook({"hook_event_name": "PostToolUse", "tool_name": "Write",
+                    "tool_input": {"file_path": str(novo), "content": novo.read_text()}})
+    ctx = out["hookSpecificOutput"]["additionalContext"]
+    assert "struct~" in ctx and "cópia provada" not in ctx
+
+
+def test_hook_nao_avisa_teste_so_parecido(repo: Path, monkeypatch):
+    """Casos diferentes têm o mesmo esqueleto: ``near`` entre dois testes é ruído no hook (fica para o review)."""
+    monkeypatch.setenv("CPCHECK_MODE", "warn")
+    corpo = ('def {n}(client):\n    client.post("/carteira", json={{"ativo": "LFT", "peso": 50}})\n'
+             '    client.post("/carteira", json={{"ativo": "NTNB", "peso": 50}})\n'
+             '    corpo = client.get("/carteira").json()\n    assert corpo["total"] == 100\n'
+             '    assert [i["ativo"] for i in corpo["itens"]] == ["LFT", "NTNB"]\n')
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_a.py").write_text(corpo.format(n="test_a"))
+    novo = repo / "tests" / "test_b.py"
+
+    def roda(texto):
+        novo.write_text(texto)
+        return run_hook({"hook_event_name": "PostToolUse", "tool_name": "Write",
+                         "tool_input": {"file_path": str(novo), "content": texto}})
+
+    assert roda(corpo.format(n="test_b") + '    assert corpo["itens"]\n') is None
+    assert "[near]" in str(roda(corpo.format(n="monta") + '    assert corpo["itens"]\n'))  # helper continua valendo
+    assert "[exact]" in str(roda(corpo.format(n="test_c")))

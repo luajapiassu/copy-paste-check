@@ -20,14 +20,15 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 
-from .config import is_test_path
+from .config import fence, is_test_name, is_test_path, is_ts
 from .extract import FunctionInfo, _words, extract_functions
+from .hook import PROVEN, STRONG, TEST_HINT
 from .index import Index, Match
 
 MODEL = "haiku"
 
 ASK_SYSTEM = (
-    "Você procura, num repositório Python, funções que já fazem o que o usuário vai precisar escrever. "
+    "Você procura, num repositório, funções que já fazem o que o usuário vai precisar escrever. "
     "Use Grep com termo específico (sem varrer pastas), olhe shared/ primeiro, abra só candidatas (~20 linhas). "
     "Saída: uma linha por item: '<n> -> [USAR arq:linha assinatura | NAO EXISTE] - como chamar / ressalva "
     "(diferenças que mudam o resultado)'. Inclua one-liners (tirar acento, é dia útil?)."
@@ -126,7 +127,10 @@ REVIEW_SYSTEM = (
     "ou o efeito é outro: outra regra, outra unidade ou outro produto (dias corridos x dias úteis, semanal x "
     "diário, renda fixa x fundo), outra operação sobre o mesmo dado (ler x gravar, criar x apagar, listar x "
     "buscar um), outra entidade ou tabela, ou só o mesmo esqueleto (CRUD, endpoint, delete+404) sobre coisas "
-    "diferentes. A própria função nova nunca é resposta. Saída: uma linha por item, exatamente: "
+    "diferentes. Para teste (test_*) a pergunta é outra: USAR só se apagar o novo não perde cobertura (mesmo "
+    "comportamento, mesma situação). Trocar só o valor do exemplo (90 por 80, 'petro' por 'vale') ou somar um assert "
+    "óbvio continua sendo a mesma situação = USAR; outro ramo, outro campo que dá erro ou outro alvo = NAO EXISTE, "
+    "por mais parecido que seja o código. A própria função nova nunca é resposta. Saída: uma linha por item, exatamente: "
     "'<n> | nome da candidata mais próxima e a diferença dela no resultado ou no efeito, ou \"nenhuma\" (até 20 "
     "palavras) | USAR arq:linha nome' ou a mesma linha terminando em '| NAO EXISTE'. O veredito vem por último e "
     "segue do que você acabou de escrever: diferença das que não contam, ou nenhuma (você escreveu 'faz o mesmo', "
@@ -145,11 +149,7 @@ class Finding:
     lineno: int
     canonica: Match | None
     ressalva: str = ""
-    origem: str = "haiku"  # haiku | execucao | descartada
-
-
-def _is_test(qualname: str) -> bool:
-    return qualname.rsplit(".", 1)[-1].startswith("test")
+    origem: str = "haiku"  # haiku | execucao | copia | parametrizar | descartada
 
 
 def _parse_review(text: str) -> dict[int, tuple[str, str]]:
@@ -208,9 +208,9 @@ def _ask_items(idx: Index, asks: list, runner: Runner) -> dict[int, tuple[str, s
         for c in cands:
             got = _find(idx.root, c.path, c.qualname)
             hint = " (rodando as duas em entradas de teste, o resultado é quase igual)" if c.kind == "execucao~" else ""
-            blocks.append(f"- {c.path}:{c.lineno} {c.qualname}{hint}\n```python\n"
+            blocks.append(f"- {c.path}:{c.lineno} {c.qualname}{hint}\n```{fence(c.path)}\n"
                           f"{_excerpt(got[1], REVIEW_LINES) if got else ''}\n```")
-        parts.append(f"## {i}. NOVA: {f.qualname}\n```python\n{(mine[1] if mine else '')[:1500]}\n```\n"
+        parts.append(f"## {i}. NOVA: {f.qualname}\n```{fence(rel)}\n{(mine[1] if mine else '')[:1500]}\n```\n"
                      "Candidatas existentes:\n" + "\n".join(blocks))
     return _parse_review(runner("\n\n".join(parts), REVIEW_SYSTEM, None, None))
 
@@ -232,12 +232,58 @@ def _expand(idx: Index, items: list, runner: Runner) -> dict[int, list[str]]:
     parts = []
     for i, (rel, f) in enumerate(items, 1):
         mine = _find(idx.root, rel, f.qualname)
-        parts.append(f"## {i}. {f.qualname}\n```python\n{(mine[1] if mine else '')[:800]}\n```")
+        parts.append(f"## {i}. {f.qualname}\n```{fence(rel)}\n{(mine[1] if mine else '')[:800]}\n```")
     try:
         text = runner("\n\n".join(parts), EXPAND_SYSTEM, None, None)
     except (RuntimeError, ValueError, subprocess.SubprocessError, OSError):
         return {}
     return {int(m.group(1)): _words(m.group(2))[:8] for m in re.finditer(r"^\W*(\d+)\W+(.+)$", text, re.M)}
+
+
+def _mentions(f: FunctionInfo, qualname: str) -> bool:
+    """``f`` usa a função ``qualname`` (locais viram ``v`` nos tokens, então nome cru = nome de fora)."""
+    name = qualname.rsplit(".", 1)[-1]
+    return name in f.tokens or f".{name}" in f.tokens
+
+
+def _bound_to_component(rel: str, f: FunctionInfo, min_tokens: int) -> bool:
+    """Função curta declarada dentro de outra em TS (``const set = …`` do componente): mexe no estado dele e não
+    dá para importar. Eram metade dos itens de um PR de tela."""
+    return is_ts(rel) and "." in f.qualname and not is_test_name(f.qualname) and f.n_tokens < min_tokens
+
+
+def _delegates(idx: Index, f: FunctionInfo, m: Match) -> bool:
+    """Uma já chama a outra: é reúso, não cópia. Era a maior fonte de alarme falso no uso real (casca que
+    resolve um parâmetro e chama a existente; rota que passou a chamar a função extraída dela)."""
+    if _mentions(f, m.qualname):
+        return True
+    got = _find(idx.root, m.path, m.qualname)
+    return bool(got and _mentions(got[0], f.qualname))
+
+
+def _proven(idx: Index, items: list, novas: set[tuple[str, str]] | None) -> tuple[list[Finding], list]:
+    """Separa o que o hash já prova, sem gastar modelo: ``copia`` (``exact``/``struct``) e, entre testes novos do
+    mesmo arquivo, ``parametrizar`` (mesma forma, só os valores mudam)."""
+    out, rest, pairs = [], [], set()
+    pr = {(rel, f.qualname) for rel, f in items}
+    for rel, f in items:
+        hits = idx.query(f, limit=50)
+        same, kind, why = [m for m in hits if m.kind in STRONG], "copia", PROVEN
+        if is_test_path(rel):
+            why += ". Teste igual: apague um" if is_test_name(f.qualname) else ". Fixture/helper: mova para o conftest.py (TS: módulo de helpers)"
+        if not same and is_test_name(f.qualname) and (novas is None or (rel, f.qualname) in novas):
+            same = [m for m in hits if m.kind == "struct~" and m.path == rel and is_test_name(m.qualname)]
+            kind, why = "parametrizar", "mesmo teste, só mudam os valores: junte com parametrize"
+        if not same:
+            rest.append((rel, f))
+            continue
+        best = min(same, key=lambda m: (m.path, m.qualname) in pr)  # prefere a que já existia antes do PR
+        pair = frozenset({(rel, f.qualname), (best.path, best.qualname)})
+        if pair not in pairs:  # duas novas iguais entre si: uma linha, não duas
+            pairs.add(pair)
+            more = f" (+{len(same) - 1} iguais no repositório)" if len(same) > 1 else ""
+            out.append(Finding(rel, f.qualname, f.lineno, best, why + more, kind))
+    return out, rest
 
 
 def _sem_acento(s: str) -> str:
@@ -248,20 +294,24 @@ def review(idx: Index, changed, runner: Runner = run_claude, k: int = 8, execute
            novas: set[tuple[str, str]] | None = None, expand: bool = False) -> list[Finding]:
     """``changed``: [(path, [FunctionInfo novas/alteradas])]. Uma chamada ao Haiku, sem ferramentas.
 
-    Teste (``test_*``) fica de fora; helper de teste entra. Item que a execução já decidiu não vai ao modelo.
+    Item que o hash ou a execução já decidiu não vai ao modelo. Teste (``test_*``) novo só vai se houver outro
+    teste parecido no índice (``near``).
     Busca por vocabulário só para função **nova** (``novas``; None = todas) fora de arquivo de teste: duplicata
     de função alterada já existia antes do PR, então ela só vai ao modelo se o índice achar par.
     ``expand``: uma chamada curta antes pede termos de busca ao modelo (nome em outro idioma, sigla).
     """
     items = [(rel, f) for rel, funcs in changed for f in funcs
-             if not _is_test(f.qualname) and f.n_tokens >= REVIEW_MIN_TOKENS]
+             if f.n_tokens >= REVIEW_MIN_TOKENS and not _bound_to_component(rel, f, idx.min_tokens)]
     pr = {(rel, f.qualname) for rel, funcs in changed for f in funcs}
-    out: list[Finding] = []
+    out, items = _proven(idx, items, novas)
+    # teste alterado que já era parecido com outro não foi criado pelo PR
+    items = [(rel, f) for rel, f in items
+             if not is_test_name(f.qualname) or novas is None or (rel, f.qualname) in novas]
     quase: dict[tuple[str, str], list[Match]] = {}
     if execute and items:
         from . import execfp  # import tardio: só quem executa paga
-        news = {rel: (idx.root / rel).read_text(encoding="utf-8", errors="replace") for rel in {r for r, _ in items}}
-        paths = [p for (p,) in idx.db.execute("SELECT path FROM files") if not is_test_path(p)]
+        news = {rel: (idx.root / rel).read_text(encoding="utf-8", errors="replace") for rel in {r for r, f in items if not is_test_name(f.qualname) and not is_ts(r)}}
+        paths = [p for (p,) in idx.db.execute("SELECT path FROM files") if not is_test_path(p) and not is_ts(p)]
         by_exec = execfp.matches(idx.root, paths, news)
         rest = []
         for rel, f in items:
@@ -274,7 +324,8 @@ def review(idx: Index, changed, runner: Runner = run_claude, k: int = 8, execute
                 rest.append((rel, f))
         items = rest
     def is_new(rel: str, f: FunctionInfo) -> bool:
-        return (novas is None or (rel, f.qualname) in novas) and not is_test_path(rel)
+        return ((novas is None or (rel, f.qualname) in novas) and not is_test_path(rel)
+                and not is_test_name(f.qualname))
 
     to_expand = [(rel, f) for rel, f in items if is_new(rel, f)] if expand else []
     termos = _expand(idx, to_expand, runner) if to_expand else {}
@@ -289,7 +340,8 @@ def review(idx: Index, changed, runner: Runner = run_claude, k: int = 8, execute
         extra = termos.get((rel, f.qualname))
         sugeridas = [m for m in idx.by_vocab(f, 4 + len(pr), extra) if (m.path, m.qualname) not in pr][:4] if extra else []
         for m in quase.get((rel, f.qualname), []) + idx.query(f, limit=3) + sugeridas + vocab:
-            if (m.path, m.qualname) not in seen and (m.path, m.qualname) != (rel, f.qualname):
+            if (m.path, m.qualname) not in seen and (m.path, m.qualname) != (rel, f.qualname) \
+                    and not _delegates(idx, f, m):
                 seen.add((m.path, m.qualname))
                 cands.append(m)
         cands = cands[: k + len(sugeridas)]  # as sugeridas pelos termos do modelo entram a mais, não no lugar
@@ -315,6 +367,9 @@ def review(idx: Index, changed, runner: Runner = run_claude, k: int = 8, execute
         # candidata listada em outro item da mesma chamada também vale: existe e o modelo viu o código dela
         pick = _pick(choice, cands) or _pick(choice, [c for _, _, cs in asks for c in cs
                                                       if (c.path, c.qualname) != (rel, f.qualname)])
+        if pick and _delegates(idx, f, pick):
+            out.append(Finding(rel, f.qualname, f.lineno, None, f"já usa {pick.qualname}", "haiku"))
+            continue
         if not pick and re.search(rf"\b{re.escape(f.qualname.rsplit('.', 1)[-1])}\b", choice):
             out.append(Finding(rel, f.qualname, f.lineno, None, "apontou a própria função", "haiku"))
             continue

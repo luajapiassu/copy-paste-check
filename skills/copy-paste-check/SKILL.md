@@ -21,6 +21,8 @@ O CLI `cpcheck` já prova a duplicata de forma determinística. Seu papel é só
 | `formula` | mesma conta escrita de outro jeito | importe a existente; se a semântica divergir (ex.: unidade, base 252 × 365), explique isso num comentário |
 | `near` | parecida, com linhas diferentes | se a diferença for um parâmetro, generalize a existente; senão, siga |
 
+`exact`/`struct` (e `[copia]` no `review`) são cópia provada por hash: nunca registre como "falso positivo". Reutilize, ou registre "cópia mantida" com o motivo. Vale também para fixture e helper de teste (mova para o `conftest.py`; em TS, um módulo de helpers). `[parametrizar]` = mesmo teste com outros valores: junte com `parametrize`.
+
 Se a existente estiver num lugar ruim para importar (ex.: dentro de um template ou de um teste), mova-a para um módulo compartilhado e faça os dois pontos importarem de lá.
 
 Só use `# cpcheck: ignore` na `def` quando a duplicação for **intencional** (ex.: arquivos que precisam ser autocontidos) e diga o motivo no mesmo comentário.

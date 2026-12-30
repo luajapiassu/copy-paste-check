@@ -7,23 +7,30 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import importlib.util
 import math
 import os
 import sqlite3
 import subprocess
+import sys
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import minhash
-from .config import Config, is_test_path
+from .config import SOURCE_EXT, Config, is_test_path, is_ts
 from .extract import FunctionInfo, extract_functions
 
 DEFAULT_EXCLUDE = [
     ".git/*", "*/.git/*", ".venv/*", "*/.venv/*", "venv/*", "node_modules/*", "*/node_modules/*",
     "*/__pycache__/*", "build/*", "dist/*", "*/alembic/versions/*", ".cpcheck/*",
+    ".next/*", "*/.next/*", "*/dist/*", "*/build/*", "*.d.ts", "*.min.js",
 ]
-_CODE_FILES = ("extract.py", "formula.py", "minhash.py", "index.py")
+_CODE_FILES = ("extract.py", "extract_ts.py", "config.py", "formula.py", "minhash.py", "index.py")
+
+
+def _installed(module: str) -> bool:
+    return importlib.util.find_spec(module) is not None  # não importa: o sympy custa ~0,5 s por hook
 
 
 def _fingerprint(config: Config) -> str:
@@ -35,7 +42,8 @@ def _fingerprint(config: Config) -> str:
     h = hashlib.blake2b(digest_size=8)
     for name in _CODE_FILES:
         h.update((Path(__file__).parent / name).read_bytes())
-    h.update(repr((config.formula, config.near, config.min_tokens, config.formula_exclude)).encode())
+    h.update(repr((config.formula and _installed("sympy"), config.near, config.min_tokens,
+                   config.formula_exclude, _installed("tree_sitter_typescript"))).encode())
     return h.hexdigest()
 
 
@@ -114,6 +122,9 @@ class Index:
         self.root = root.resolve()
         self.config = config or Config.load(self.root)
         self.min_tokens = self.config.min_tokens
+        if self.config.formula and not _installed("sympy"):  # ficou um mês desligada sem ninguém notar
+            print("cpcheck: formula = true, mas falta o sympy: fórmulas não são checadas "
+                  "(instale com o extra [formula])", file=sys.stderr)
         db_dir = self.root / ".cpcheck"
         db_dir.mkdir(exist_ok=True)
         if not (db_dir / ".gitignore").exists():  # ninguém precisa lembrar de ignorar o índice
@@ -140,6 +151,7 @@ class Index:
             self.db.commit()
         # índice já na versão certa: abrir não escreve nada, então outro hook gravando não trava a consulta deste
         self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.execute("PRAGMA cache_size=-65536")  # 64 MB: com os 2 MB padrão o primeiro scan relia o disco sem parar
         self.has_vocab = bool(self.db.execute("SELECT 1 FROM sqlite_master WHERE name='vocab'").fetchone())
 
     def _seed_from_worktree(self, db_path: Path, version: str) -> None:
@@ -185,16 +197,16 @@ class Index:
             return p.as_posix()
 
     # ---- escrita -----------------------------------------------------------
-    def _iter_py(self, exclude: list[str]):
+    def _iter_source(self, exclude: list[str]):
         for dirpath, dirnames, filenames in os.walk(self.root):
             rel_dir = Path(dirpath).relative_to(self.root).as_posix()
             dirnames[:] = [
                 d for d in dirnames
-                if not any(fnmatch.fnmatch(f"{rel_dir}/{d}/x".lstrip("./"), pat) for pat in exclude)
+                if not any(fnmatch.fnmatch(f"{rel_dir}/{d}/x".removeprefix("./"), pat) for pat in exclude)
                 and not os.path.exists(os.path.join(dirpath, d, ".git"))  # worktree/submódulo = outro checkout
             ]
             for name in filenames:
-                if name.endswith(".py"):
+                if name.endswith(SOURCE_EXT):
                     rel = f"{rel_dir}/{name}".removeprefix("./")
                     if not any(fnmatch.fnmatch(rel, pat) for pat in exclude):
                         yield rel
@@ -241,7 +253,11 @@ class Index:
         known = {p: (sha, stamp) for p, sha, stamp in self.db.execute("SELECT path, sha, stamp FROM files")}
         seen: set[str] = set()
         todo: list[tuple[str, str, str, str]] = []  # (rel, sha, stamp, source)
-        for rel in self._iter_py(exclude):
+        ts, ts_skipped = _installed("tree_sitter_typescript"), 0
+        for rel in self._iter_source(exclude):
+            if is_ts(rel) and not ts:
+                ts_skipped += 1
+                continue
             seen.add(rel)
             path = self.root / rel
             st = path.stat()
@@ -255,6 +271,9 @@ class Index:
                 self.db.execute("UPDATE files SET stamp=? WHERE path=?", (stamp, rel))
                 continue
             todo.append((rel, sha, stamp, data.decode("utf-8", errors="replace")))
+        if ts_skipped:
+            print(f"cpcheck: {ts_skipped} arquivos TS/JS fora da checagem: falta o tree-sitter "
+                  "(instale com o extra [ts])", file=sys.stderr)
         pool = (ProcessPoolExecutor(max_workers=min(8, os.cpu_count() or 1))
                 if len(todo) >= PARALLEL_MIN_FILES else None)
         try:
@@ -294,15 +313,18 @@ class Index:
         Ignora arquivos de teste (helper de teste copiado aparece pelo ``query``) e a própria função.
         """
         # ``terms``: busca só por eles
-        return self.search(f.vocab.split() if terms is None else terms, k, (f.path, f.qualname))
+        return self.search(f.vocab.split() if terms is None else terms, k, (f.path, f.qualname), is_ts(f.path))
 
-    def search(self, terms: list[str], k: int = 8, skip: tuple[str, str] | None = None) -> list[Match]:
-        """Busca por palavras soltas no vocabulário das funções (sem modelo, zero tokens)."""
+    def search(self, terms: list[str], k: int = 8, skip: tuple[str, str] | None = None,
+               ts: bool | None = None) -> list[Match]:
+        """Busca por palavras soltas no vocabulário das funções (sem modelo, zero tokens). ``ts``: só TS/JS
+        (True) ou só Python (False), porque uma não importa a outra; None = todas."""
         terms = sorted(set(terms))
         if not self.has_vocab or not terms:
             return []
+        lang = "" if ts is None else f"AND path {'NOT ' if ts else ''}LIKE '%.py' "
         rows = self.db.execute(
-            "SELECT path, qualname, lineno, bm25(vocab) FROM vocab WHERE vocab MATCH ? ORDER BY bm25(vocab) LIMIT ?",
+            f"SELECT path, qualname, lineno, bm25(vocab) FROM vocab WHERE vocab MATCH ? {lang}ORDER BY bm25(vocab) LIMIT ?",
             (" OR ".join(f'"{w}"' for w in terms), k + 20)).fetchall()
         return [Match("vocab", -score, p, q, ln) for p, q, ln, score in rows
                 if (p, q) != skip and not is_test_path(p)][:k]

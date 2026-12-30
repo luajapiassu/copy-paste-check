@@ -167,6 +167,13 @@ class _Converter:
 
 def _canonical(expr) -> str | None:
     try:
+        return _canonical_text(expr)
+    except ValueError:  # número com mais de 4300 dígitos (10 ** 5000) não vira texto: derrubava o scan inteiro
+        return None
+
+
+def _canonical_text(expr) -> str | None:
+    try:
         expr = sp.cancel(sp.expand(sp.expand_log(expr, force=True)))
     except Exception:  # sympy pode falhar em casos exóticos; nunca travar
         return None

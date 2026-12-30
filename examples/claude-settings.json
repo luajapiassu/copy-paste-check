@@ -8,7 +8,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Write|Edit|MultiEdit",
+        "matcher": "Write|Edit|MultiEdit|Bash|PowerShell",
         "hooks": [{ "type": "command", "command": "cpcheck hook", "timeout": 10 }]
       }
     ]

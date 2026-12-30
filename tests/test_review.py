@@ -471,3 +471,160 @@ def test_parse_review_correcao_no_meio_do_texto():
 def test_parse_veredito_no_fim():
     got = judge._parse_review("1 | f faz o mesmo; só muda o nome | USAR a.py:3 f\n2 | g usa dias corridos | NAO EXISTE")
     assert got == {1: ("USAR a.py:3 f", "f faz o mesmo; só muda o nome"), 2: ("NAO EXISTE", "g usa dias corridos")}
+
+
+# ---- alarme falso do review em uso real (2026-12) --------------------------------------------------------
+
+def _mexidas(idx, src: str, rel: str = "novo.py"):
+    (idx.root / rel).parent.mkdir(parents=True, exist_ok=True)
+    (idx.root / rel).write_text(textwrap.dedent(src), encoding="utf-8")
+    idx.scan()
+    return [(rel, extract_functions(textwrap.dedent(src), rel, 1, False))]
+
+
+def _nao_chama(*a):
+    raise AssertionError("não devia chamar o modelo")
+
+
+def test_copia_identica_e_provada_sem_modelo(idx):
+    """Saía como opinião do modelo ([haiku]) e foi descartada como falso positivo; o hash já prova."""
+    changed = _mexidas(idx, '''
+        def tira_acento(s):
+            limpo = unicodedata.normalize("NFKD", s or "")
+            return "".join(c for c in limpo if not unicodedata.combining(c)).casefold().strip()
+    ''')
+    (f,) = judge.review(idx, changed, runner=_nao_chama, execute=False)
+    assert (f.canonica.qualname, f.origem) == ("fold", "copia")
+    assert "não é falso positivo" in f.ressalva
+
+
+def test_funcao_que_ja_chama_a_existente_nao_e_duplicata(idx):
+    changed = _mexidas(idx, '''
+        def _fold_ou_vazio(texto):
+            """fold sem acento, casefold, strip."""
+            if texto is None:
+                return ""
+            return calc.fold(texto)
+    ''')
+    vistos = []
+    judge.review(idx, changed, runner=lambda p, *a: vistos.append(p) or "1 | nenhuma | NAO EXISTE", execute=False)
+    assert all("shared/calc.py:8 fold" not in p for p in vistos)
+
+
+def test_existente_que_chama_a_nova_nao_e_duplicata(idx):
+    """Extrair um pedaço da rota: a rota passa a chamar a nova, não é cópia dela."""
+    (idx.root / "rota.py").write_text("def rota_limpar(texto):\n    log(texto)\n    return _limpar_texto(texto)\n")
+    changed = _mexidas(idx, "def _limpar_texto(texto):\n    return guarda(texto.strip().lower())\n")
+    vistos = []
+    judge.review(idx, changed, runner=lambda p, *a: vistos.append(p) or "1 | nenhuma | NAO EXISTE", execute=False)
+    assert all("rota_limpar" not in p for p in vistos)
+
+
+@pytest.mark.parametrize("existente,nova", [
+    # ``float(v)`` e o parser de "1.234,56" coincidem nos números, e só um lê o texto
+    ("def _num(v):\n    return float(v) * 1.0\n",
+     "def le_numero(v):\n    if isinstance(v, (int, float)):\n        return float(v)\n"
+     "    return float(v.replace('R$', '').replace('.', '').replace(',', '.'))\n"),
+    # um só tira espaço, o outro recusa vazio e mais de uma linha
+    ("def _texto(v):\n    if not isinstance(v, str):\n        return None\n    v = v.strip()\n    return v or None\n",
+     "def assunto(s):\n    s = s.strip()\n    if not s or '\\n' in s:\n        raise ValueError('uma linha')\n"
+     "    return s\n"),
+], ids=["float x parser", "strip x validador"])
+def test_execucao_so_prova_quando_as_duas_respondem_as_mesmas_entradas(tmp_path: Path, existente, nova):
+    pytest.importorskip("pandas")
+    (tmp_path / "a.py").write_text(existente)
+    found = execfp.matches(tmp_path, ["a.py"], {"novo.py": nova}, python=sys.executable)
+    assert [m.kind for ms in found.values() for m in ms] in ([], ["execucao~"])
+
+
+# ---- testes repetidos ------------------------------------------------------------------------------------
+
+TESTE = '''
+def test_soma_da_carteira(client):
+    client.post("/carteira", json={"ativo": "LFT", "peso": 50})
+    client.post("/carteira", json={"ativo": "NTNB", "peso": 50})
+    corpo = client.get("/carteira").json()
+    assert corpo["total"] == 100
+    assert [i["ativo"] for i in corpo["itens"]] == ["LFT", "NTNB"]
+'''
+
+
+def _com_teste_existente(idx, novo: str, rel: str):
+    (idx.root / "tests").mkdir(exist_ok=True)
+    (idx.root / "tests" / "test_a.py").write_text(TESTE, encoding="utf-8")
+    if rel == "tests/test_a.py":
+        return _mexidas(idx, TESTE + novo, rel), {(rel, "test_novo")}
+    return _mexidas(idx, novo, rel), None
+
+
+def test_teste_copiado_e_provado_sem_modelo(idx):
+    novo = TESTE.replace("test_soma_da_carteira", "test_novo").replace("corpo", "resp")
+    changed, _ = _com_teste_existente(idx, novo, "tests/test_b.py")
+    (f,) = judge.review(idx, changed, runner=_nao_chama, execute=False)
+    assert (f.qualname, f.canonica.qualname, f.origem) == ("test_novo", "test_soma_da_carteira", "copia")
+    assert "conftest" not in f.ressalva and "apague" in f.ressalva
+
+
+def test_fixture_copiada_sugere_conftest(idx):
+    fixture = '''
+        @pytest.fixture
+        def {n}(monkeypatch):
+            chave = b"0" * 32
+            monkeypatch.setattr(relogio, "_agora", lambda: chave)
+            monkeypatch.setattr(relogio, "_fuso", lambda: "local")
+            yield chave
+            relogio.restaurar()
+    '''
+    (idx.root / "tests").mkdir()
+    (idx.root / "tests" / "test_a.py").write_text(textwrap.dedent(fixture.format(n="relogio_fixo")))
+    changed = _mexidas(idx, fixture.format(n="local"), "tests/test_b.py")
+    (f,) = judge.review(idx, changed, runner=_nao_chama, execute=False)
+    assert (f.canonica.qualname, f.origem) == ("relogio_fixo", "copia") and "conftest" in f.ressalva
+
+
+def test_mesmo_teste_com_outros_valores_e_para_parametrizar(idx):
+    novo = TESTE.replace("test_soma_da_carteira", "test_novo").replace("50", "40").replace("100", "80")
+    changed, _ = _com_teste_existente(idx, novo, "tests/test_a.py")
+    changed = [(rel, [f for f in fs if f.qualname == "test_novo"]) for rel, fs in changed]
+    (f,) = judge.review(idx, changed, runner=_nao_chama, execute=False)
+    assert (f.canonica.qualname, f.origem) == ("test_soma_da_carteira", "parametrizar")
+
+
+def test_teste_parecido_vai_ao_modelo_com_a_regra_de_teste(idx):
+    novo = TESTE.replace("test_soma_da_carteira", "test_novo") + '    assert corpo["itens"]\n'
+    changed, _ = _com_teste_existente(idx, novo, "tests/test_b.py")
+    vistos = []
+
+    def runner(prompt, system, *a):
+        vistos.append((prompt, system))
+        return "1 | mesma verificação | USAR tests/test_a.py:2 test_soma_da_carteira"
+
+    (f,) = judge.review(idx, changed, runner=runner, execute=False)
+    assert len(vistos) == 1 and "NOVA: test_novo" in vistos[0][0] and "test_*" in vistos[0][1]
+    assert (f.canonica.qualname, f.origem) == ("test_soma_da_carteira", "haiku")
+
+
+def test_teste_sem_parecido_nao_gasta_modelo(idx):
+    changed = _mexidas(idx, "def test_vol(serie):\n    assert vol_trailing(serie, 252) == approx(0.15)\n", "tests/test_b.py")
+    assert judge.review(idx, changed, runner=_nao_chama, execute=False, expand=True) == []
+
+
+def test_modelo_que_aponta_funcao_ja_chamada_pela_nova_nao_vale(idx):
+    """A existente saiu das candidatas deste item, mas aparece em outro item da mesma chamada."""
+    changed = _mexidas(idx, '''
+        def _fold_ou_vazio(texto):
+            """fold do nome do cliente, para salvar cliente."""
+            if texto is None:
+                return ""
+            return calc.fold(texto)
+
+
+        def _tira_acento(s):
+            """fold sem acento."""
+            n = unicodedata.normalize("NFKD", s or "")
+            return "".join(c for c in n if not unicodedata.combining(c)).lower().strip()
+    ''')
+    resposta = "1 | mesma coisa | USAR shared/calc.py:8 fold\n2 | lower x casefold | USAR shared/calc.py:8 fold"
+    got = {f.qualname: f.canonica and f.canonica.qualname
+           for f in judge.review(idx, changed, runner=lambda *a: resposta, execute=False)}
+    assert got == {"_fold_ou_vazio": None, "_tira_acento": "fold"}

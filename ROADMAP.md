@@ -18,6 +18,10 @@ Regra geral: **tudo que dá para provar com regra é determinístico; o LLM só 
 - [x] Teste ao vivo do isolamento do CLI (`CPCHECK_LIVE=1 pytest -k isolada`): falha se a chamada mínima passar de 5 mil tokens
 - [x] `cpcheck bench`: mede o `review` contra um gabarito do próprio repositório (o gabarito não mora aqui)
 - [x] CI do próprio repo (pytest em Linux e Windows)
+- [x] TS/TSX/JS com tree-sitter (extra `[ts]`)
+- [x] Hook vê arquivo editado pelo terminal (Bash/PowerShell)
+- [x] Testes repetidos: `[copia]`, `[parametrizar]` e regra própria no julgamento
+- [x] Alarme falso medido em uso real: cópia por hash não passa mais pelo modelo, função que já chama a existente sai das candidatas, Edit em arquivo grande não cobra função antiga
 
 ## O que as medições ensinaram
 
@@ -49,7 +53,7 @@ Medido em um repositório Python real (~850 arquivos, ~6.700 funções):
 - [ ] `ask`: não cruza português e inglês (o `review` cruza com uma chamada curta ao modelo; o `ask` não, para custar zero).
 - [ ] Execução: 39 das 147 funções puras do repositório de teste ainda não rodam (pedem dicionário, lista de registros ou objeto do projeto).
 - [ ] `near` em pares curtos com cláusula extra fica abaixo do ruído (xfail em `tests/labeled_near.py`); hoje quem pega esse caso é o `review`.
-- [ ] TS/TSX: hoje só Python.
+- [ ] TS/TSX: componente grande com um pedaço copiado (bloco de JSX) não aparece; a unidade é a função.
 - [ ] Distribuição: hoje é instalar direto do repositório (`uv pip install "git+https://github.com/luajapiassu/copy-paste-check"`); tag ou plugin só se a main instável virar problema.
 
 ## Fora de escopo (por ora)

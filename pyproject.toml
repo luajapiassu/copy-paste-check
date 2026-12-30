@@ -9,7 +9,8 @@ dependencies = []
 
 [project.optional-dependencies]
 formula = ["sympy>=1.12"]
-dev = ["pytest>=8", "sympy>=1.12", "numpy", "pandas"]
+ts = ["tree-sitter>=0.23", "tree-sitter-typescript>=0.23"]
+dev = ["tree-sitter>=0.23", "tree-sitter-typescript>=0.23", "pytest>=8", "sympy>=1.12", "numpy", "pandas"]
 
 [project.scripts]
 cpcheck = "copy_paste_check.cli:main"
